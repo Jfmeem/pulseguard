@@ -1,0 +1,98 @@
+from datetime import datetime
+from os import getenv
+from typing import Annotated, Literal
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, WithJsonSchema
+
+DEFAULT_TARGETS = "http://127.0.0.1:8001/health,http://127.0.0.1:8001/unavailable"
+ALLOWED_TARGETS = frozenset(
+    url.strip()
+    for url in getenv("PULSEGUARD_ALLOWED_URLS", DEFAULT_TARGETS).split(",")
+    if url.strip()
+)
+
+
+def validate_target(url: str) -> str:
+    if url not in ALLOWED_TARGETS:
+        raise ValueError("URL is outside the monitoring allowlist")
+    return url
+
+
+AllowedURL = Annotated[
+    str,
+    Field(max_length=2048),
+    AfterValidator(validate_target),
+    WithJsonSchema({"type": "string", "enum": sorted(ALLOWED_TARGETS)}, mode="validation"),
+]
+CheckError = Literal["timeout", "request_failed", "target_not_allowed"]
+IncidentStatus = Literal["open", "resolved"]
+
+
+class CheckRequest(BaseModel):
+    url: AllowedURL
+
+
+class CheckResult(BaseModel):
+    url: str
+    status_code: int | None = None
+    response_time_ms: float | None = None
+    is_healthy: bool = False
+    error: CheckError | None = None
+
+
+class MonitorSettings(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    url: str
+    expected_status: int = Field(default=200, ge=200, le=599)
+    interval_seconds: int = Field(default=30, ge=5, le=86400)
+
+
+class MonitorCreate(MonitorSettings):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    url: AllowedURL
+
+
+class MonitorRead(MonitorSettings):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    next_check_at: datetime
+    last_checked_at: datetime | None
+    last_is_healthy: bool | None
+
+
+class CheckRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    monitor_id: int
+    checked_at: datetime
+    status_code: int | None
+    response_time_ms: float | None
+    is_healthy: bool
+    error: CheckError | None
+
+
+class IncidentRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    monitor_id: int
+    status: IncidentStatus
+    started_at: datetime
+    opened_at: datetime
+    resolved_at: datetime | None
+
+
+class IncidentDetail(BaseModel):
+    incident: IncidentRead
+    checks: list[CheckRead]
+
+
+class UptimeRead(BaseModel):
+    monitor_id: int
+    hours: int
+    total_checks: int
+    successful_checks: int
+    uptime_percent: float | None

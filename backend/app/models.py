@@ -1,0 +1,60 @@
+from typing import Literal
+
+from sqlalchemy import Double, ForeignKey, Index, String
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    type_annotation_map = {float: Double()}
+
+
+class Monitor(Base):
+    __tablename__ = "monitors"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    url: Mapped[str] = mapped_column(String(2048))
+    expected_status: Mapped[int]
+    interval_seconds: Mapped[int]
+    next_check_at: Mapped[float] = mapped_column(index=True)
+    last_checked_at: Mapped[float | None]
+    last_is_healthy: Mapped[bool | None]
+    failure_streak: Mapped[int] = mapped_column(default=0)
+    first_failed_at: Mapped[float | None]
+
+
+class MonitorCheck(Base):
+    __tablename__ = "monitor_checks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    monitor_id: Mapped[int] = mapped_column(ForeignKey("monitors.id"))
+    checked_at: Mapped[float]
+    status_code: Mapped[int | None]
+    response_time_ms: Mapped[float | None]
+    is_healthy: Mapped[bool]
+    error: Mapped[str | None] = mapped_column(String(32))
+
+    __table_args__ = (Index("ix_monitor_checks_monitor_time", "monitor_id", "checked_at"),)
+
+
+class Incident(Base):
+    __tablename__ = "incidents"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    monitor_id: Mapped[int] = mapped_column(ForeignKey("monitors.id"), index=True)
+    started_at: Mapped[float]
+    opened_at: Mapped[float]
+    resolved_at: Mapped[float | None]
+
+    @property
+    def status(self) -> Literal["open", "resolved"]:
+        return "open" if self.resolved_at is None else "resolved"
+
+
+Index(
+    "uq_incidents_one_open_per_monitor",
+    Incident.monitor_id,
+    unique=True,
+    postgresql_where=Incident.resolved_at.is_(None),
+    sqlite_where=Incident.resolved_at.is_(None),
+)
