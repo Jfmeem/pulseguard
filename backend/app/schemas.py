@@ -2,7 +2,7 @@ from datetime import datetime
 from os import getenv
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, WithJsonSchema
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 DEFAULT_TARGETS = "http://127.0.0.1:8001/health,http://127.0.0.1:8001/unavailable"
 ALLOWED_TARGETS = frozenset(
@@ -20,9 +20,12 @@ def validate_target(url: str) -> str:
 
 AllowedURL = Annotated[
     str,
-    Field(max_length=2048),
+    Field(
+        max_length=2048,
+        description="Exact URL from the server's monitoring allowlist",
+        examples=["http://127.0.0.1:8001/health"],
+    ),
     AfterValidator(validate_target),
-    WithJsonSchema({"type": "string", "enum": sorted(ALLOWED_TARGETS)}, mode="validation"),
 ]
 CheckError = Literal["timeout", "request_failed", "target_not_allowed"]
 IncidentStatus = Literal["open", "resolved"]
@@ -96,3 +99,11 @@ class UptimeRead(BaseModel):
     total_checks: int
     successful_checks: int
     uptime_percent: float | None
+
+
+class DashboardSummary(BaseModel):
+    total_monitors: int
+    healthy_monitors: int
+    unhealthy_monitors: int
+    pending_monitors: int
+    open_incidents: int

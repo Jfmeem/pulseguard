@@ -3,6 +3,9 @@ alembic
 asyncpg
 fastapi
 httpx
+pwdlib[argon2]
 pydantic
+PyJWT>=2.10,<3
+python-multipart
 sqlalchemy[asyncio]>=2,<3
 uvicorn

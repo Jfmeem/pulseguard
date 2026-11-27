@@ -8,6 +8,14 @@ class Base(DeclarativeBase):
     type_annotation_map = {float: Double()}
 
 
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(32), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+
+
 class Monitor(Base):
     __tablename__ = "monitors"
 
@@ -21,6 +29,13 @@ class Monitor(Base):
     last_is_healthy: Mapped[bool | None]
     failure_streak: Mapped[int] = mapped_column(default=0)
     first_failed_at: Mapped[float | None]
+
+
+class MonitorOwnership(Base):
+    __tablename__ = "monitor_ownership"
+
+    monitor_id: Mapped[int] = mapped_column(ForeignKey("monitors.id"), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
 
 
 class MonitorCheck(Base):
