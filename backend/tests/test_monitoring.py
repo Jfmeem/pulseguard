@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,6 +19,7 @@ from backend.app.database import PROJECT_ROOT, make_engine, migration_connection
 from backend.app.main import create_app
 from backend.app.models import Incident, Monitor, MonitorCheck
 from backend.app.schemas import CheckResult
+from backend.app.sentry_events import fetch_project_events
 
 TARGET = "http://127.0.0.1:8001/health"
 TEST_PASSWORD = "test-only-passphrase"
@@ -185,3 +187,95 @@ class MonitoringTest(IsolatedAsyncioTestCase):
                 self.assertEqual((await client.get("/monitors/1")).json()["name"], "Legacy API")
                 timeline = (await client.get("/incidents/1")).json()
                 self.assertEqual(timeline["checks"][0]["status_code"], 503)
+
+    async def test_sentry_sync_deduplicates_events_and_scopes_timeline_by_owner_and_time(self):
+        directory = self.enterContext(TemporaryDirectory())
+        path = (Path(directory) / "sentry.db").as_posix()
+        async with open_client(f"sqlite+aiosqlite:///{path}") as (client, app):
+            async with app.state.monitoring.sessions() as session:
+                await create_account(session, "owner", TEST_PASSWORD)
+                await create_account(session, "viewer", TEST_PASSWORD)
+            owner = await login(client, "owner")
+            viewer = await login(client, "viewer")
+            settings = {"name": "Demo API", "url": TARGET, "interval_seconds": 3600}
+            owned_monitor = await client.post("/monitors", headers=owner, json=settings)
+            viewer_monitor = await client.post("/monitors", headers=viewer, json=settings)
+            monitor_id = owned_monitor.json()["id"]
+
+            started = int(time()) - 300
+            async with app.state.monitoring.sessions.begin() as session:
+                incident = Incident(
+                    monitor_id=monitor_id, started_at=started,
+                    opened_at=started + 10, resolved_at=started + 60,
+                )
+                session.add(incident)
+                for delta, code in ((0, 503), (10, 503), (60, 200)):
+                    session.add(MonitorCheck(
+                        monitor_id=monitor_id, checked_at=started + delta,
+                        status_code=code, is_healthy=code == 200,
+                    ))
+            timeline_url = f"/incidents/{incident.id}/timeline"
+            import_url = f"/monitors/{monitor_id}/sentry/sync"
+            events_url = f"/monitors/{monitor_id}/sentry/events"
+            denied = await client.get(timeline_url, headers=viewer)
+            self.assertEqual(denied.status_code, 404)
+
+            def sentry_event(event_id, delta):
+                return {
+                    "eventID": event_id, "title": "PulseGuard demo exception", "groupID": "101",
+                    "metadata": {"type": "RuntimeError"},
+                    "dateCreated": datetime.fromtimestamp(started + delta, UTC).isoformat(),
+                    "request": {"data": "unused-raw-request"},
+                }
+
+            rate_limited = True
+
+            def fake_sentry(request):
+                self.assertEqual(request.url.host, "us.sentry.io")
+                self.assertEqual(request.url.path, "/api/0/projects/demo-org/python-fastapi/events/")
+                self.assertEqual(request.url.params["statsPeriod"], "24h")
+                self.assertEqual(request.headers["Authorization"], "Bearer test-read-token")
+                if request.url.params.get("cursor") == "page-two":
+                    if rate_limited:
+                        return httpx.Response(429)
+                    return httpx.Response(200, json=[sentry_event("B" * 32, 5), sentry_event("c" * 32, 61)])
+                return httpx.Response(
+                    200,
+                    json=[sentry_event("a" * 32, -1), sentry_event("b" * 32, 5), {"invalid": True}],
+                    headers={"Link": '<https://untrusted.invalid/elsewhere?cursor=page-two>; rel="next"; results="true"'},
+                )
+
+            async def mocked_fetch(source):
+                return await fetch_project_events(source, transport=httpx.MockTransport(fake_sentry))
+
+            with patch.dict("os.environ", {
+                "PULSEGUARD_SENTRY_ORG": "demo-org", "PULSEGUARD_SENTRY_PROJECT": "python-fastapi",
+                "PULSEGUARD_SENTRY_USERNAME": "owner", "PULSEGUARD_SENTRY_MONITOR_ID": str(monitor_id),
+                "PULSEGUARD_SENTRY_AUTH_TOKEN": "test-read-token", "PULSEGUARD_SENTRY_REGION": "us",
+            }), patch("backend.app.main.fetch_project_events", side_effect=mocked_fetch) as fetch:
+                self.assertEqual((await client.post(import_url, headers=viewer)).status_code, 404)
+                wrong_monitor = f"/monitors/{viewer_monitor.json()['id']}/sentry/sync"
+                self.assertEqual((await client.post(wrong_monitor, headers=viewer)).status_code, 409)
+                fetch.assert_not_called()
+
+                self.assertEqual((await client.post(import_url, headers=owner)).status_code, 503)
+                self.assertEqual((await client.get(events_url, headers=owner)).json(), [])
+
+                rate_limited = False
+                responses = await asyncio.gather(*(client.post(import_url, headers=owner) for _ in range(2)))
+                self.assertTrue(all(response.status_code == 200 for response in responses), responses)
+                counts = [response.json() for response in responses]
+                self.assertEqual(sorted(result["imported"] for result in counts), [0, 3])
+                self.assertEqual(sorted(result["already_saved"] for result in counts), [0, 3])
+                self.assertTrue(all(result["skipped_invalid"] == 1 and not result["has_more"] for result in counts))
+
+            self.assertEqual((await client.get(events_url, headers=viewer)).status_code, 404)
+            events = await client.get(events_url, headers=owner)
+            self.assertEqual([event["event_id"] for event in events.json()], ["c" * 32, "b" * 32, "a" * 32])
+            self.assertNotIn("unused-raw-request", events.text)
+            evidence = (await client.get(timeline_url, headers=owner)).json()
+            self.assertEqual([entry["source"] for entry in evidence], ["health_check", "sentry", "health_check", "health_check"])
+            self.assertEqual(evidence[1]["event"]["event_id"], "b" * 32)
+            self.assertEqual(evidence[-1]["check"]["status_code"], 200)
+            page = (await client.get(f"{timeline_url}?limit=2&offset=1", headers=owner)).json()
+            self.assertEqual(page, evidence[1:3])

@@ -1,6 +1,6 @@
 from typing import Literal
 
-from sqlalchemy import Double, ForeignKey, Index, String
+from sqlalchemy import Double, ForeignKey, Index, String, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -50,6 +50,24 @@ class MonitorCheck(Base):
     error: Mapped[str | None] = mapped_column(String(32))
 
     __table_args__ = (Index("ix_monitor_checks_monitor_time", "monitor_id", "checked_at"),)
+
+
+class SentryEvent(Base):
+    __tablename__ = "sentry_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    monitor_id: Mapped[int] = mapped_column(ForeignKey("monitors.id"))
+    event_id: Mapped[str] = mapped_column(String(32))
+    occurred_at: Mapped[float]
+    title: Mapped[str] = mapped_column(String(300))
+    exception_type: Mapped[str | None] = mapped_column(String(120))
+    issue_id: Mapped[str | None] = mapped_column(String(32))
+    project: Mapped[str] = mapped_column(String(128))
+
+    __table_args__ = (
+        UniqueConstraint("monitor_id", "event_id", name="uq_sentry_events_monitor_event"),
+        Index("ix_sentry_events_monitor_time", "monitor_id", "occurred_at"),
+    )
 
 
 class Incident(Base):

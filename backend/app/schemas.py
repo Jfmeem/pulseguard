@@ -93,6 +93,40 @@ class IncidentDetail(BaseModel):
     checks: list[CheckRead]
 
 
+class SentryEventRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    event_id: str
+    monitor_id: int
+    occurred_at: datetime
+    title: str
+    exception_type: str | None
+    issue_id: str | None
+    project: str
+
+
+class SentrySyncRead(BaseModel):
+    imported: int
+    already_saved: int
+    skipped_invalid: int
+    has_more: bool
+
+
+class CheckEvidence(BaseModel):
+    source: Literal["health_check"] = "health_check"
+    occurred_at: datetime
+    check: CheckRead
+
+
+class SentryEvidence(BaseModel):
+    source: Literal["sentry"] = "sentry"
+    occurred_at: datetime
+    event: SentryEventRead
+
+
+IncidentEvidence = Annotated[CheckEvidence | SentryEvidence, Field(discriminator="source")]
+
+
 class UptimeRead(BaseModel):
     monitor_id: int
     hours: int

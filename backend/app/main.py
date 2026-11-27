@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .auth import CurrentUser, router as auth_router, signing_key
 from .database import database_url, make_engine, migrate_database
 from .dependencies import Monitoring, Session
-from .models import Incident, Monitor, MonitorCheck, MonitorOwnership
+from .models import Incident, Monitor, MonitorCheck, MonitorOwnership, SentryEvent
 from .monitoring import MonitoringService, check_endpoint
 from .schemas import (
     CheckRead,
@@ -19,12 +19,17 @@ from .schemas import (
     CheckResult,
     DashboardSummary,
     IncidentDetail,
+    IncidentEvidence,
     IncidentRead,
     IncidentStatus,
     MonitorCreate,
     MonitorRead,
+    SentryEventRead,
+    SentrySyncRead,
     UptimeRead,
 )
+from .sentry_events import SentryRequestError, SentrySettings, fetch_project_events, save_project_events
+from .timeline import incident_evidence
 
 
 @asynccontextmanager
@@ -143,6 +148,45 @@ def create_app(url: str | None = None) -> FastAPI:
             uptime_percent=round(100 * successful / total, 2) if total else None,
         )
 
+    @app.post("/monitors/{monitor_id}/sentry/sync", response_model=SentrySyncRead, tags=["Sentry"])
+    async def sync_sentry_events(
+        monitor_id: EntityID, user: CurrentUser, session: Session, monitoring: Monitoring
+    ) -> SentrySyncRead:
+        await require_monitor(session, monitor_id, user.id)
+        try:
+            settings = SentrySettings.from_environment()
+        except ValueError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from None
+        if settings.monitor_id != monitor_id or settings.username != user.username:
+            raise HTTPException(status_code=409, detail="Sentry import is not configured for this monitor")
+
+        await session.close()
+        try:
+            events, has_more = await fetch_project_events(settings)
+        except SentryRequestError as error:
+            raise HTTPException(status_code=error.status_code, detail=str(error)) from None
+
+        async with monitoring.write_lock, monitoring.sessions() as write_session:
+            return await save_project_events(write_session, settings, events, has_more)
+
+    @app.get("/monitors/{monitor_id}/sentry/events", response_model=list[SentryEventRead], tags=["Sentry"])
+    async def list_sentry_events(
+        monitor_id: EntityID,
+        user: CurrentUser,
+        session: Session,
+        limit: Limit = 50,
+        offset: Offset = 0,
+    ):
+        await require_monitor(session, monitor_id, user.id)
+        query = (
+            select(SentryEvent)
+            .where(SentryEvent.monitor_id == monitor_id)
+            .order_by(SentryEvent.occurred_at.desc(), SentryEvent.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(await session.scalars(query))
+
     @app.get("/incidents", response_model=list[IncidentRead])
     async def list_incidents(
         user: CurrentUser,
@@ -173,13 +217,7 @@ def create_app(url: str | None = None) -> FastAPI:
         limit: Limit = 100,
         offset: Offset = 0,
     ):
-        incident = await session.scalar(
-            select(Incident).where(
-                Incident.id == incident_id, Incident.monitor_id.in_(owned_ids(user.id))
-            )
-        )
-        if incident is None:
-            raise HTTPException(status_code=404, detail="Incident not found")
+        incident = await require_incident(session, incident_id, user.id)
         query = select(MonitorCheck).where(
             MonitorCheck.monitor_id == incident.monitor_id,
             MonitorCheck.checked_at >= incident.started_at,
@@ -188,6 +226,17 @@ def create_app(url: str | None = None) -> FastAPI:
             query = query.where(MonitorCheck.checked_at <= incident.resolved_at)
         query = query.order_by(MonitorCheck.checked_at, MonitorCheck.id).limit(limit).offset(offset)
         return {"incident": incident, "checks": list(await session.scalars(query))}
+
+    @app.get("/incidents/{incident_id}/timeline", response_model=list[IncidentEvidence])
+    async def get_incident_timeline(
+        incident_id: EntityID,
+        user: CurrentUser,
+        session: Session,
+        limit: Limit = 100,
+        offset: Offset = 0,
+    ) -> list[IncidentEvidence]:
+        incident = await require_incident(session, incident_id, user.id)
+        return await incident_evidence(session, incident, limit, offset)
 
     @app.get("/dashboard/summary", response_model=DashboardSummary)
     async def dashboard_summary(user: CurrentUser, session: Session) -> DashboardSummary:
@@ -227,6 +276,15 @@ async def require_monitor(session: AsyncSession, monitor_id: int, user_id: int) 
     if monitor is None:
         raise HTTPException(status_code=404, detail="Monitor not found")
     return monitor
+
+
+async def require_incident(session: AsyncSession, incident_id: int, user_id: int) -> Incident:
+    incident = await session.scalar(
+        select(Incident).where(Incident.id == incident_id, Incident.monitor_id.in_(owned_ids(user_id)))
+    )
+    if incident is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    return incident
 
 
 app = create_app()

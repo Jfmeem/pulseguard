@@ -70,6 +70,27 @@ The original `POST /checks` still runs a one-off check. Its response body report
 
 The demo sends error events with stack traces. Its Sentry configuration excludes request bodies, headers, cookies, query strings, and stack frame locals. With the DSN unset, the demo health endpoints still run locally.
 
+## Import Sentry errors into an incident timeline
+
+1. Sign in to [PulseGuard Swagger](http://127.0.0.1:8000/docs) and use `GET /monitors` to find the ID of your demo API monitor. Create the monitor using the incident walkthrough above if needed.
+2. In Sentry, open **User Settings → Personal Tokens** and create a token with the `project:read` scope. The token's account needs access to the demo project. [Sentry authentication](https://docs.sentry.io/api/auth/) · [Project event endpoint](https://docs.sentry.io/api/events/list-a-projects-error-events/)
+3. Stop the main PulseGuard process on port `8000` and use the following in its PowerShell window. Replace the example organization, project, PulseGuard username, and monitor ID. Use `us` for a US Sentry organization or `de` for an EU organization. Enter the read token when PowerShell prompts you.
+
+   ```powershell
+   $env:PULSEGUARD_SENTRY_ORG = 'your-sentry-org'
+   $env:PULSEGUARD_SENTRY_PROJECT = 'python-fastapi'
+   $env:PULSEGUARD_SENTRY_REGION = 'us'
+   $env:PULSEGUARD_SENTRY_USERNAME = 'myuser'
+   $env:PULSEGUARD_SENTRY_MONITOR_ID = '1'
+   $env:PULSEGUARD_SENTRY_AUTH_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Paste your Sentry read token' -AsSecureString)).Password
+   .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --port 8000
+   ```
+
+4. Sign in to PulseGuard again and run `POST /monitors/{monitor_id}/sentry/sync`. The response shows how many events were imported, already saved, or skipped as invalid. Use `GET /monitors/{monitor_id}/sentry/events` to see the events saved for that monitor.
+5. To see an error alongside failed checks, open a demo incident using the incident walkthrough. While the incident is open, trigger `POST /demo/sentry-error` on port `8001`. Once the error appears in Sentry, sync again and open `GET /incidents/{incident_id}/timeline` on port `8000`.
+
+Each sync reads up to five pages of errors from the previous 24 hours. The integration maps one Sentry project to one PulseGuard monitor. The timeline orders checks and imported errors by time and includes Sentry errors that occurred between the incident's first failed check and its recovery. For an open incident, it includes errors through the current time. PulseGuard stores event summaries and Sentry issue IDs. Sentry holds the full stack traces.
+
 ## How the backend fits together
 
 - `backend/app/main.py` defines the monitoring and dashboard routes and starts the scheduler in FastAPI's lifespan.
