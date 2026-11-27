@@ -1,0 +1,89 @@
+import json
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+import httpx
+import sentry_sdk
+from sentry_sdk.transport import Transport
+
+
+def load_demo_app():
+    source = Path(__file__).resolve().parents[2] / "demo-app" / "main.py"
+    spec = spec_from_file_location("pulseguard_demo", source)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.app
+
+
+class CaptureTransport(Transport):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+
+    def capture_envelope(self, envelope):
+        event = envelope.get_event()
+        if event is not None:
+            self.events.append(event)
+
+
+class DemoSentryTest(IsolatedAsyncioTestCase):
+    async def test_demo_remains_available_without_sentry(self):
+        with patch.dict("os.environ", {"PULSEGUARD_SENTRY_DSN": ""}):
+            with patch.object(sentry_sdk, "init") as initialize:
+                app = load_demo_app()
+                initialize.assert_not_called()
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://demo.local"
+        ) as client:
+            self.assertEqual((await client.get("/health")).status_code, 200)
+            self.assertEqual((await client.get("/unavailable")).status_code, 503)
+            response = await client.post("/demo/sentry-error")
+            self.assertEqual(response.status_code, 503)
+            self.assertIn("PULSEGUARD_SENTRY_DSN", response.json()["detail"])
+
+    async def test_unhandled_demo_error_sends_one_scrubbed_event(self):
+        capture = CaptureTransport()
+        previous_client = sentry_sdk.get_client()
+        initialize = sentry_sdk.init
+        try:
+            with patch.dict("os.environ", {
+                "PULSEGUARD_SENTRY_DSN": "https://test-key@example.invalid/1",
+                "PULSEGUARD_SENTRY_ENVIRONMENT": "test",
+            }):
+                with patch.object(
+                    sentry_sdk, "init", side_effect=lambda **options: initialize(transport=capture, **options)
+                ):
+                    app = load_demo_app()
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                base_url="http://demo.local",
+            ) as client:
+                response = await client.post(
+                    "/demo/sentry-error?query=private-query",
+                    headers={"Authorization": "Bearer private-token", "Cookie": "id=private-cookie"},
+                    json={"test": "private-body"},
+                )
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual((await client.get("/health")).status_code, 200)
+
+            self.assertEqual(len(capture.events), 1)
+            event = capture.events[0]
+            self.assertEqual(event["tags"]["service"], "pulseguard-demo")
+            self.assertEqual(event["environment"], "test")
+            exception = event["exception"]["values"][-1]
+            self.assertEqual(exception["type"], "RuntimeError")
+            self.assertEqual(exception["value"], "PulseGuard demo exception")
+            self.assertTrue(exception["stacktrace"]["frames"])
+            self.assertTrue(all("vars" not in frame for frame in exception["stacktrace"]["frames"]))
+            payload = json.dumps(event)
+            for private_value in ("private-query", "private-token", "private-cookie", "private-body"):
+                self.assertNotIn(private_value, payload)
+        finally:
+            active_client = sentry_sdk.get_client()
+            sentry_sdk.get_global_scope().set_client(previous_client)
+            if active_client is not previous_client:
+                active_client.close(timeout=0)

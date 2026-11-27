@@ -7,5 +7,6 @@ pwdlib[argon2]
 pydantic
 PyJWT>=2.10,<3
 python-multipart
+sentry-sdk[fastapi]>=2.77,<3
 sqlalchemy[asyncio]>=2,<3
 uvicorn

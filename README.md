@@ -54,6 +54,22 @@ Access tokens expire after 30 minutes. By default, a restart also requires signi
 
 The original `POST /checks` still runs a one-off check. Its response body reports the target's HTTP status. Use `/monitors/{monitor_id}/checks` to record a measurement and update incident state.
 
+## Capture a demo exception in Sentry
+
+1. Create a FastAPI project in Sentry and copy its DSN from **Project Settings → Client Keys (DSN)**. [Sentry’s FastAPI setup guide](https://docs.sentry.io/platforms/python/integrations/fastapi/)
+2. Stop the demo API if it is running. In PowerShell from the project folder, install the updated requirements, set the DSN in that window, and restart the demo API.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+   $env:PULSEGUARD_SENTRY_DSN = 'PASTE_YOUR_SENTRY_DSN_HERE'
+   .\.venv\Scripts\python.exe -m uvicorn --app-dir demo-app main:app --port 8001
+   ```
+
+3. Open the [demo API’s Swagger UI](http://127.0.0.1:8001/docs) and execute `POST /demo/sentry-error`. The route deliberately returns HTTP `500`.
+4. In the Sentry project's **Issues** view, look for `PulseGuard demo exception`. Open the event to see the exception stack trace, the `development` environment, and the `service:pulseguard-demo` tag.
+
+The demo sends error events with stack traces. Its Sentry configuration excludes request bodies, headers, cookies, query strings, and stack frame locals. With the DSN unset, the demo health endpoints still run locally.
+
 ## How the backend fits together
 
 - `backend/app/main.py` defines the monitoring and dashboard routes and starts the scheduler in FastAPI's lifespan.
