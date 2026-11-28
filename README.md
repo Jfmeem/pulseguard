@@ -91,6 +91,36 @@ The demo sends error events with stack traces. Its Sentry configuration excludes
 
 Each sync reads up to five pages of errors from the previous 24 hours. The integration maps one Sentry project to one PulseGuard monitor. The timeline orders checks and imported errors by time and includes Sentry errors that occurred between the incident's first failed check and its recovery. For an open incident, it includes errors through the current time. PulseGuard stores event summaries and Sentry issue IDs. Sentry holds the full stack traces.
 
+## Test a repeated failed-login alert
+
+1. In PulseGuard Swagger on port `8000`, use `GET /monitors` to find your demo monitor ID. In Command Prompt from the project folder, generate a local ingest key and copy the output.
+
+   ```cmd
+   .venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+2. Restart the main PulseGuard API with these settings in its Command Prompt. Replace the example username and ID with your PulseGuard account and monitor ID.
+
+   ```cmd
+   set "PULSEGUARD_SECURITY_USERNAME=myuser"
+   set "PULSEGUARD_SECURITY_MONITOR_ID=1"
+   set "PULSEGUARD_SECURITY_INGEST_KEY=PASTE_YOUR_GENERATED_KEY"
+   .venv\Scripts\python.exe -m uvicorn backend.app.main:app --port 8000
+   ```
+
+3. In a second Command Prompt, set the same monitor ID and key and restart the demo API.
+
+   ```cmd
+   set "PULSEGUARD_SECURITY_MONITOR_ID=1"
+   set "PULSEGUARD_SECURITY_INGEST_KEY=PASTE_YOUR_GENERATED_KEY"
+   .venv\Scripts\python.exe -m uvicorn --app-dir demo-app main:app --port 8001
+   ```
+
+4. In [demo Swagger](http://127.0.0.1:8001/docs), execute `POST /demo/security/failure` five times within five minutes with `{"source": "demo-client"}`. The fifth response includes an `alert_id`.
+5. Sign in again in [PulseGuard Swagger](http://127.0.0.1:8000/docs) and run `GET /monitors/{monitor_id}/security/alerts`. To see the alert in an incident timeline, open a demo incident first and repeat the test with a new source label, such as `incident-demo`. `GET /incidents/{incident_id}/timeline` includes a `security_alert` entry when the alert was triggered during the incident.
+
+External senders use `POST /monitors/{monitor_id}/security/events` with the `X-PulseGuard-Ingest-Key` header. Each event carries a UUID, the `login_failed` type, and a keyed SHA-256 source fingerprint. The collector uses receipt time and stores each UUID once per monitor. It raises one alert when five failures from that source arrive within five minutes, with a five-minute cooldown per monitor and source. The synthetic demo accepts a source label and applies an HMAC before sending it. [OWASP logging guidance](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)
+
 ## How the backend fits together
 
 - `backend/app/main.py` defines the monitoring and dashboard routes and starts the scheduler in FastAPI's lifespan.

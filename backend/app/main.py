@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .auth import CurrentUser, router as auth_router, signing_key
 from .database import database_url, make_engine, migrate_database
 from .dependencies import Monitoring, Session
-from .models import Incident, Monitor, MonitorCheck, MonitorOwnership, SentryEvent
+from .models import Incident, Monitor, MonitorCheck, MonitorOwnership, SecurityAlert, SecurityEvent, SentryEvent
 from .monitoring import MonitoringService, check_endpoint
 from .schemas import (
     CheckRead,
@@ -24,10 +24,15 @@ from .schemas import (
     IncidentStatus,
     MonitorCreate,
     MonitorRead,
+    SecurityAlertRead,
+    SecurityEventCreate,
+    SecurityEventRead,
+    SecurityIngestRead,
     SentryEventRead,
     SentrySyncRead,
     UptimeRead,
 )
+from .security_events import SecurityIngest, authorize_monitor, record_failed_login
 from .sentry_events import SentryRequestError, SentrySettings, fetch_project_events, save_project_events
 from .timeline import incident_evidence
 
@@ -182,6 +187,42 @@ def create_app(url: str | None = None) -> FastAPI:
             select(SentryEvent)
             .where(SentryEvent.monitor_id == monitor_id)
             .order_by(SentryEvent.occurred_at.desc(), SentryEvent.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(await session.scalars(query))
+
+    @app.post("/monitors/{monitor_id}/security/events", response_model=SecurityIngestRead, tags=["Security"])
+    async def ingest_security_event(
+        monitor_id: EntityID, body: SecurityEventCreate, binding: SecurityIngest, monitoring: Monitoring
+    ) -> SecurityIngestRead:
+        async with monitoring.write_lock, monitoring.sessions.begin() as session:
+            await authorize_monitor(session, binding, monitor_id)
+            return await record_failed_login(session, monitor_id, body)
+
+    @app.get("/monitors/{monitor_id}/security/events", response_model=list[SecurityEventRead], tags=["Security"])
+    async def list_security_events(
+        monitor_id: EntityID, user: CurrentUser, session: Session, limit: Limit = 50, offset: Offset = 0
+    ):
+        await require_monitor(session, monitor_id, user.id)
+        query = (
+            select(SecurityEvent)
+            .where(SecurityEvent.monitor_id == monitor_id)
+            .order_by(SecurityEvent.received_at.desc(), SecurityEvent.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(await session.scalars(query))
+
+    @app.get("/monitors/{monitor_id}/security/alerts", response_model=list[SecurityAlertRead], tags=["Security"])
+    async def list_security_alerts(
+        monitor_id: EntityID, user: CurrentUser, session: Session, limit: Limit = 50, offset: Offset = 0
+    ):
+        await require_monitor(session, monitor_id, user.id)
+        query = (
+            select(SecurityAlert)
+            .where(SecurityAlert.monitor_id == monitor_id)
+            .order_by(SecurityAlert.triggered_at.desc(), SecurityAlert.id.desc())
             .limit(limit)
             .offset(offset)
         )

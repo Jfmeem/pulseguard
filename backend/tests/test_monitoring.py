@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from time import time
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import httpx
 import jwt
@@ -279,3 +280,88 @@ class MonitoringTest(IsolatedAsyncioTestCase):
             self.assertEqual(evidence[-1]["check"]["status_code"], 200)
             page = (await client.get(f"{timeline_url}?limit=2&offset=1", headers=owner)).json()
             self.assertEqual(page, evidence[1:3])
+
+    async def test_security_ingest_deduplicates_and_alerts_within_rolling_window(self):
+        directory = self.enterContext(TemporaryDirectory())
+        path = (Path(directory) / "security.db").as_posix()
+        async with open_client(f"sqlite+aiosqlite:///{path}") as (client, app):
+            async with app.state.monitoring.sessions() as session:
+                await create_account(session, "owner", TEST_PASSWORD)
+                await create_account(session, "viewer", TEST_PASSWORD)
+            owner = await login(client, "owner")
+            viewer = await login(client, "viewer")
+            settings = {"name": "Demo API", "url": TARGET, "interval_seconds": 3600}
+            owned_monitor = await client.post("/monitors", headers=owner, json=settings)
+            viewer_monitor = await client.post("/monitors", headers=viewer, json=settings)
+            monitor_id = owned_monitor.json()["id"]
+            other_id = viewer_monitor.json()["id"]
+            events_url = f"/monitors/{monitor_id}/security/events"
+            alerts_url = f"/monitors/{monitor_id}/security/alerts"
+            base_time = int(time()) - 650
+            key = "test-ingest-key-" + "x" * 32
+            header = {"X-PulseGuard-Ingest-Key": key}
+
+            def event(fingerprint="a" * 64):
+                return {"event_id": str(uuid4()), "event_type": "login_failed", "source_fingerprint": fingerprint}
+
+            async def send(payload):
+                response = await client.post(events_url, headers=header, json=payload)
+                self.assertEqual(response.status_code, 200, response.text)
+                return response.json()
+
+            async with app.state.monitoring.sessions.begin() as session:
+                incident = Incident(
+                    monitor_id=monitor_id,
+                    started_at=base_time + 300,
+                    opened_at=base_time + 301,
+                    resolved_at=base_time + 400,
+                )
+                session.add(incident)
+                for delta, code in ((300, 503), (400, 200)):
+                    session.add(MonitorCheck(
+                        monitor_id=monitor_id,
+                        checked_at=base_time + delta,
+                        status_code=code,
+                        is_healthy=code == 200,
+                    ))
+            timeline_url = f"/incidents/{incident.id}/timeline"
+
+            with patch.dict("os.environ", {
+                "PULSEGUARD_SECURITY_USERNAME": "owner",
+                "PULSEGUARD_SECURITY_MONITOR_ID": str(monitor_id),
+                "PULSEGUARD_SECURITY_INGEST_KEY": key,
+            }), patch("backend.app.security_events.time", return_value=base_time) as clock:
+                one_event = event()
+                self.assertEqual((await client.post(events_url, json=one_event)).status_code, 401)
+                wrong_key = {"X-PulseGuard-Ingest-Key": "wrong"}
+                denied = await client.post(events_url, headers=wrong_key, json=one_event)
+                self.assertEqual(denied.status_code, 401)
+                wrong_monitor = f"/monitors/{other_id}/security/events"
+                denied = await client.post(wrong_monitor, headers=header, json=one_event)
+                self.assertEqual(denied.status_code, 404)
+                self.assertEqual(await send(one_event), {"recorded": True, "alert_id": None})
+                self.assertEqual(await send(one_event), {"recorded": False, "alert_id": None})
+
+                clock.return_value = base_time + 301
+                self.assertIsNone((await send(event("b" * 64)))["alert_id"])
+                for _ in range(4):
+                    self.assertIsNone((await send(event()))["alert_id"])
+                receipts = await asyncio.gather(send(event()), send(event()))
+                alert_ids = [receipt["alert_id"] for receipt in receipts if receipt["alert_id"] is not None]
+                self.assertEqual(len(alert_ids), 1)
+                first_alert = alert_ids[0]
+
+                clock.return_value = base_time + 602
+                for _ in range(4):
+                    self.assertIsNone((await send(event()))["alert_id"])
+                self.assertIsNotNone((await send(event()))["alert_id"])
+
+            self.assertEqual((await client.get(alerts_url, headers=viewer)).status_code, 404)
+            self.assertEqual((await client.get(events_url, headers=header)).status_code, 401)
+            alerts = (await client.get(alerts_url, headers=owner)).json()
+            self.assertEqual([alert["failure_count"] for alert in alerts], [5, 5])
+            events = (await client.get(events_url, headers=owner)).json()
+            self.assertEqual(len(events), 13)
+            timeline = (await client.get(timeline_url, headers=owner)).json()
+            self.assertEqual([record["source"] for record in timeline], ["health_check", "security_alert", "health_check"])
+            self.assertEqual(timeline[1]["alert"]["id"], first_alert)

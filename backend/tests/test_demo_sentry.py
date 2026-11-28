@@ -1,8 +1,10 @@
 import json
+from hmac import digest
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
+from uuid import UUID
 
 import httpx
 import sentry_sdk
@@ -87,3 +89,33 @@ class DemoSentryTest(IsolatedAsyncioTestCase):
             sentry_sdk.get_global_scope().set_client(previous_client)
             if active_client is not previous_client:
                 active_client.close(timeout=0)
+
+
+class DemoSecurityTest(IsolatedAsyncioTestCase):
+    async def test_demo_sends_only_a_fingerprinted_security_event_to_pulseguard(self):
+        key = "test-ingest-key-" + "x" * 32
+
+        def collector(request):
+            self.assertEqual(str(request.url), "http://127.0.0.1:8000/monitors/8/security/events")
+            self.assertEqual(request.headers["X-PulseGuard-Ingest-Key"], key)
+            body = json.loads(request.content)
+            self.assertEqual(set(body), {"event_id", "event_type", "source_fingerprint"})
+            self.assertEqual(UUID(body["event_id"]).version, 4)
+            self.assertEqual(body["event_type"], "login_failed")
+            self.assertEqual(body["source_fingerprint"], digest(key.encode(), b"demo-user", "sha256").hex())
+            return httpx.Response(200, json={"recorded": True, "alert_id": None})
+
+        with patch.dict("os.environ", {
+            "PULSEGUARD_SENTRY_DSN": "",
+            "PULSEGUARD_SECURITY_MONITOR_ID": "8",
+            "PULSEGUARD_SECURITY_INGEST_KEY": key,
+        }):
+            app = load_demo_app()
+            upstream = httpx.AsyncClient(transport=httpx.MockTransport(collector))
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://demo.local"
+            ) as client:
+                with patch("httpx.AsyncClient", return_value=upstream):
+                    response = await client.post("/demo/security/failure", json={"source": "demo-user"})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json(), {"recorded": True, "alert_id": None})

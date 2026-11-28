@@ -1,6 +1,7 @@
 from datetime import datetime
 from os import getenv
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
@@ -112,6 +113,37 @@ class SentrySyncRead(BaseModel):
     has_more: bool
 
 
+class SecurityEventCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: UUID
+    event_type: Literal["login_failed"] = "login_failed"
+    source_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class SecurityEventRead(SecurityEventCreate):
+    model_config = ConfigDict(from_attributes=True)
+
+    monitor_id: int
+    received_at: datetime
+
+
+class SecurityIngestRead(BaseModel):
+    recorded: bool
+    alert_id: int | None = None
+
+
+class SecurityAlertRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    monitor_id: int
+    alert_type: Literal["repeated_login_failures"]
+    source_fingerprint: str
+    triggered_at: datetime
+    failure_count: int
+
+
 class CheckEvidence(BaseModel):
     source: Literal["health_check"] = "health_check"
     occurred_at: datetime
@@ -124,7 +156,15 @@ class SentryEvidence(BaseModel):
     event: SentryEventRead
 
 
-IncidentEvidence = Annotated[CheckEvidence | SentryEvidence, Field(discriminator="source")]
+class SecurityEvidence(BaseModel):
+    source: Literal["security_alert"] = "security_alert"
+    occurred_at: datetime
+    alert: SecurityAlertRead
+
+
+IncidentEvidence = Annotated[
+    CheckEvidence | SentryEvidence | SecurityEvidence, Field(discriminator="source")
+]
 
 
 class UptimeRead(BaseModel):

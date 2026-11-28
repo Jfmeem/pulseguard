@@ -70,6 +70,38 @@ class SentryEvent(Base):
     )
 
 
+class SecurityEvent(Base):
+    __tablename__ = "security_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    monitor_id: Mapped[int] = mapped_column(ForeignKey("monitors.id"))
+    event_id: Mapped[str] = mapped_column(String(36))
+    event_type: Mapped[str] = mapped_column(String(32))
+    source_fingerprint: Mapped[str] = mapped_column(String(64))
+    received_at: Mapped[float]
+
+    __table_args__ = (
+        UniqueConstraint("monitor_id", "event_id", name="uq_security_events_monitor_event"),
+        Index("ix_security_events_monitor_source_time", "monitor_id", "source_fingerprint", "received_at"),
+    )
+
+
+class SecurityAlert(Base):
+    __tablename__ = "security_alerts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    monitor_id: Mapped[int] = mapped_column(ForeignKey("monitors.id"))
+    alert_type: Mapped[str] = mapped_column(String(40))
+    source_fingerprint: Mapped[str] = mapped_column(String(64))
+    triggered_at: Mapped[float]
+    failure_count: Mapped[int]
+
+    __table_args__ = (
+        Index("ix_security_alerts_monitor_time", "monitor_id", "triggered_at"),
+        Index("ix_security_alerts_monitor_source_time", "monitor_id", "source_fingerprint", "triggered_at"),
+    )
+
+
 class Incident(Base):
     __tablename__ = "incidents"
 
