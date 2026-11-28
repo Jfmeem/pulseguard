@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from os import getenv
 from time import time
 from typing import Annotated
 
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .auth import CurrentUser, router as auth_router, signing_key
 from .database import database_url, make_engine, migrate_database
 from .dependencies import Monitoring, Session
+from .incident_analysis import DEFAULT_MODEL, build_incident_analysis, request_ai_interpretation
 from .models import Incident, Monitor, MonitorCheck, MonitorOwnership, SecurityAlert, SecurityEvent, SentryEvent
 from .monitoring import MonitoringService, check_endpoint
 from .schemas import (
@@ -18,6 +20,8 @@ from .schemas import (
     CheckRequest,
     CheckResult,
     DashboardSummary,
+    IncidentAnalysis,
+    IncidentAnalysisRequest,
     IncidentDetail,
     IncidentEvidence,
     IncidentRead,
@@ -278,6 +282,29 @@ def create_app(url: str | None = None) -> FastAPI:
     ) -> list[IncidentEvidence]:
         incident = await require_incident(session, incident_id, user.id)
         return await incident_evidence(session, incident, limit, offset)
+
+    @app.post("/incidents/{incident_id}/analysis", response_model=IncidentAnalysis)
+    async def analyze_incident(
+        incident_id: EntityID,
+        user: CurrentUser,
+        session: Session,
+        options: IncidentAnalysisRequest | None = None,
+    ) -> IncidentAnalysis:
+        incident = await require_incident(session, incident_id, user.id)
+        analysis = await build_incident_analysis(session, incident)
+        if options is None or not options.use_ai:
+            return analysis
+
+        api_key = getenv("PULSEGUARD_OPENAI_API_KEY", "").strip()
+        if not api_key:
+            analysis.ai_status = "not_configured"
+            return analysis
+
+        await session.close()
+        model = getenv("PULSEGUARD_OPENAI_MODEL", "").strip() or DEFAULT_MODEL
+        analysis.ai = await request_ai_interpretation(analysis.facts, api_key, model)
+        analysis.ai_status = "generated" if analysis.ai is not None else "unavailable"
+        return analysis
 
     @app.get("/dashboard/summary", response_model=DashboardSummary)
     async def dashboard_summary(user: CurrentUser, session: Session) -> DashboardSummary:

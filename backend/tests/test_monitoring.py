@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,8 +18,9 @@ from sqlalchemy import insert
 from backend.app.accounts import claim_existing, create_account
 from backend.app.auth import TOKEN_AUDIENCE, TOKEN_ISSUER
 from backend.app.database import PROJECT_ROOT, make_engine, migration_connection
+from backend.app.incident_analysis import request_ai_interpretation
 from backend.app.main import create_app
-from backend.app.models import Incident, Monitor, MonitorCheck
+from backend.app.models import Incident, Monitor, MonitorCheck, SecurityAlert, SentryEvent
 from backend.app.schemas import CheckResult
 from backend.app.sentry_events import fetch_project_events
 
@@ -365,3 +367,112 @@ class MonitoringTest(IsolatedAsyncioTestCase):
             timeline = (await client.get(timeline_url, headers=owner)).json()
             self.assertEqual([record["source"] for record in timeline], ["health_check", "security_alert", "health_check"])
             self.assertEqual(timeline[1]["alert"]["id"], first_alert)
+
+    async def test_analysis_uses_only_incident_evidence_and_keeps_local_fallback(self):
+        directory = self.enterContext(TemporaryDirectory())
+        path = (Path(directory) / "analysis.db").as_posix()
+        async with open_client(f"sqlite+aiosqlite:///{path}") as (client, app):
+            async with app.state.monitoring.sessions() as session:
+                await create_account(session, "owner", TEST_PASSWORD)
+                await create_account(session, "viewer", TEST_PASSWORD)
+            owner = await login(client, "owner")
+            viewer = await login(client, "viewer")
+            settings = {"name": "Demo API", "url": TARGET, "interval_seconds": 3600}
+            monitor = await client.post("/monitors", headers=owner, json=settings)
+            monitor_id = monitor.json()["id"]
+            other_monitor = await client.post("/monitors", headers=viewer, json=settings)
+            other_id = other_monitor.json()["id"]
+            start = int(time()) - 500
+
+            async with app.state.monitoring.sessions.begin() as session:
+                incident = Incident(
+                    monitor_id=monitor_id, started_at=start, opened_at=start + 50, resolved_at=start + 300
+                )
+                session.add(incident)
+                for delta, status, healthy, error in (
+                    (-1, 418, False, None), (0, 503, False, None),
+                    (50, 503, False, None), (100, None, False, "timeout"),
+                    (300, 200, True, None), (301, 200, True, None),
+                ):
+                    session.add(MonitorCheck(
+                        monitor_id=monitor_id, checked_at=start + delta,
+                        status_code=status, is_healthy=healthy, error=error,
+                    ))
+                session.add_all([
+                    SentryEvent(
+                        monitor_id=monitor_id, event_id="a" * 32, occurred_at=start + 60,
+                        project="demo-project", title="application-private-text", exception_type="RuntimeError",
+                    ),
+                    SentryEvent(
+                        monitor_id=other_id, event_id="b" * 32, occurred_at=start + 70,
+                        project="other-project", title="unrelated private error",
+                    ),
+                    SecurityAlert(
+                        monitor_id=monitor_id, alert_type="repeated_login_failures", source_fingerprint="c" * 64,
+                        triggered_at=start + 150, failure_count=5,
+                    ),
+                ])
+
+            route = f"/incidents/{incident.id}/analysis"
+            choices = {
+                "interpretation": "Repeated HTTP 503 responses and a timeout suggest a service availability issue.",
+                "next_steps": ["Compare service logs with the failed HTTP checks."],
+            }
+            provider_busy = False
+
+            def fake_openai(request):
+                self.assertEqual(str(request.url), "https://api.openai.com/v1/responses")
+                self.assertEqual(request.headers["Authorization"], "Bearer test-model-key")
+                payload = json.loads(request.content)
+                self.assertEqual(payload["model"], "test-incident-model")
+                self.assertIs(payload["store"], False)
+                self.assertIs(payload["text"]["format"]["strict"], True)
+                self.assertNotIn("application-private-text", payload["input"])
+                self.assertNotIn("c" * 64, payload["input"])
+                self.assertEqual(json.loads(payload["input"]), {
+                    "status": "resolved", "failed_checks": 3, "successful_checks": 1,
+                    "failed_status_codes": [{"status_code": 503, "count": 2}],
+                    "check_errors": [{"error": "timeout", "count": 1}],
+                    "sentry_errors": 1, "security_alerts": 1, "duration_seconds": 300,
+                })
+                if provider_busy:
+                    return httpx.Response(429)
+                return httpx.Response(200, json={"status": "completed", "output": [
+                    {"type": "reasoning"},
+                    {"type": "message", "content": [{"type": "output_text", "text": json.dumps(choices)}]},
+                ]})
+
+            async def call_model(facts, key, model):
+                return await request_ai_interpretation(facts, key, model, transport=httpx.MockTransport(fake_openai))
+
+            with patch("backend.app.main.request_ai_interpretation", side_effect=call_model) as model_call:
+                with patch.dict("os.environ", {"PULSEGUARD_OPENAI_API_KEY": ""}):
+                    response = await client.post(route, headers=owner)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    local = response.json()
+                    self.assertEqual(local["ai_status"], "not_requested")
+                    self.assertEqual(local["facts"]["failed_checks"], 3)
+                    self.assertEqual(local["facts"]["successful_checks"], 1)
+                    self.assertEqual(local["facts"]["sentry_errors"], 1)
+                    self.assertEqual(local["facts"]["security_alerts"], 1)
+                    unavailable = await client.post(route, headers=owner, json={"use_ai": True})
+                    self.assertEqual(unavailable.json()["ai_status"], "not_configured")
+
+                with patch.dict("os.environ", {
+                    "PULSEGUARD_OPENAI_API_KEY": "test-model-key", "PULSEGUARD_OPENAI_MODEL": "test-incident-model",
+                }):
+                    denied = await client.post(route, headers=viewer, json={"use_ai": True})
+                    self.assertEqual(denied.status_code, 404)
+                    model_call.assert_not_called()
+
+                    generated = await client.post(route, headers=owner, json={"use_ai": True})
+                    self.assertEqual(generated.status_code, 200, generated.text)
+                    self.assertEqual(generated.json()["ai_status"], "generated")
+                    self.assertEqual(generated.json()["ai"], choices)
+                    self.assertEqual(generated.json()["facts"], local["facts"])
+
+                    provider_busy = True
+                    fallback = await client.post(route, headers=owner, json={"use_ai": True})
+                    self.assertEqual(fallback.status_code, 200, fallback.text)
+                    self.assertEqual(fallback.json()["ai_status"], "unavailable")
+                    self.assertEqual(fallback.json()["summary"], local["summary"])

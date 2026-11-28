@@ -2,6 +2,20 @@
 
 PulseGuard checks API availability, records response times and HTTP results, and opens an incident when a monitor repeatedly fails. A separate demo API lets you reproduce an outage and recovery locally.
 
+## Open the dashboard
+
+Start the main API on port `8000` and the demo API on port `8001` using the commands below. In a third Command Prompt in the project folder, run these commands with Node.js 20.19+ or 22.12+ installed.
+
+```cmd
+cd frontend
+npm ci
+npm run dev
+```
+
+Visit [PulseGuard Dashboard](http://127.0.0.1:5173) and sign in with your PulseGuard account. Use **Add monitor** to register the demo endpoint `http://127.0.0.1:8001/health`, then open the monitor and click **Run check**. The dashboard also shows response times, incident evidence and briefings, imported Sentry errors, and security alerts. The page refreshes its endpoint data every 20 seconds while open.
+
+The frontend talks to FastAPI through Vite's local `/api` proxy. For a production build, run `npm run build` from `frontend`.
+
 ## Run locally on Windows
 
 Use Python 3.11 or newer. Open two Command Prompt windows in the project folder. In the first, create the virtual environment if needed and install the dependencies.
@@ -120,6 +134,19 @@ Each sync reads up to five pages of errors from the previous 24 hours. The integ
 5. Sign in again in [PulseGuard Swagger](http://127.0.0.1:8000/docs) and run `GET /monitors/{monitor_id}/security/alerts`. To see the alert in an incident timeline, open a demo incident first and repeat the test with a new source label, such as `incident-demo`. `GET /incidents/{incident_id}/timeline` includes a `security_alert` entry when the alert was triggered during the incident.
 
 External senders use `POST /monitors/{monitor_id}/security/events` with the `X-PulseGuard-Ingest-Key` header. Each event carries a UUID, the `login_failed` type, and a keyed SHA-256 source fingerprint. The collector uses receipt time and stores each UUID once per monitor. It raises one alert when five failures from that source arrive within five minutes, with a five-minute cooldown per monitor and source. The synthetic demo accepts a source label and applies an HMAC before sending it. [OWASP logging guidance](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)
+
+## Generate an incident briefing
+
+1. Sign in to [PulseGuard Swagger](http://127.0.0.1:8000/docs) and copy an incident ID from `GET /incidents`. Use the incident walkthrough above if you need a demo incident.
+2. Execute `POST /incidents/{incident_id}/analysis` with `{"use_ai": false}`. The response shows the incident status, failed and successful checks, failed HTTP status codes, request errors, Sentry error and security alert counts, and suggested investigation steps. It covers the incident's whole timeline.
+3. To try an OpenAI explanation, create an API key and set the variable below in the Command Prompt that starts PulseGuard. Restart PulseGuard, sign in again, and execute the same route with `{"use_ai": true}`. [OpenAI API quickstart](https://developers.openai.com/api/docs/quickstart)
+
+   ```cmd
+   set "PULSEGUARD_OPENAI_API_KEY=PASTE_YOUR_API_KEY_HERE"
+   .venv\Scripts\python.exe -m uvicorn backend.app.main:app --port 8000
+   ```
+
+The optional request sends aggregate counts, status, and duration to OpenAI. PulseGuard keeps URLs, raw logs, identifiers, stack traces, credentials, and source fingerprints local. The default model is `gpt-4.1-mini`. You can choose a Structured Outputs-compatible model with `PULSEGUARD_OPENAI_MODEL`. The local briefing remains available if the key is missing or the model request fails. [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
 
 ## How the backend fits together
 

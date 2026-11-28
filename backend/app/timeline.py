@@ -10,10 +10,14 @@ from .schemas import (
 )
 
 
+def evidence_end(incident: Incident) -> float:
+    return incident.resolved_at if incident.resolved_at is not None else time()
+
+
 async def incident_evidence(
     session: AsyncSession, incident: Incident, limit: int, offset: int
 ) -> list[IncidentEvidence]:
-    ends_at = incident.resolved_at if incident.resolved_at is not None else time()
+    ends_at = evidence_end(incident)
     checks = select(
         literal("health_check").label("source"),
         MonitorCheck.id.label("record_id"),

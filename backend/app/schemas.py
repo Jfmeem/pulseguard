@@ -167,6 +167,49 @@ IncidentEvidence = Annotated[
 ]
 
 
+class IncidentAnalysisRequest(BaseModel):
+    use_ai: bool = Field(default=False, description="Request an optional OpenAI explanation of the incident counts")
+
+
+class FailedStatusCount(BaseModel):
+    status_code: int
+    count: int
+
+
+class CheckErrorCount(BaseModel):
+    error: CheckError
+    count: int
+
+
+class IncidentFacts(BaseModel):
+    status: IncidentStatus
+    started_at: datetime
+    evidence_through: datetime
+    resolved_at: datetime | None
+    failed_checks: int
+    successful_checks: int
+    failed_status_codes: list[FailedStatusCount]
+    check_errors: list[CheckErrorCount]
+    sentry_errors: int
+    security_alerts: int
+
+
+class AIInterpretation(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    interpretation: str = Field(min_length=1, max_length=600)
+    next_steps: list[Annotated[str, Field(min_length=1, max_length=180)]] = Field(min_length=1, max_length=4)
+
+
+class IncidentAnalysis(BaseModel):
+    incident_id: int
+    facts: IncidentFacts
+    summary: str
+    next_steps: list[str]
+    ai_status: Literal["not_requested", "not_configured", "unavailable", "generated"] = "not_requested"
+    ai: AIInterpretation | None = None
+
+
 class UptimeRead(BaseModel):
     monitor_id: int
     hours: int
