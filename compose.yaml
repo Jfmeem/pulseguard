@@ -1,0 +1,83 @@
+name: pulseguard
+
+x-pulseguard-python: &pulseguard-python
+  build: .
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: pulseguard
+      POSTGRES_USER: pulseguard
+      POSTGRES_PASSWORD: ${PULSEGUARD_POSTGRES_PASSWORD:-pulseguard-local}
+    volumes:
+      - pulseguard-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "pulseguard", "-d", "pulseguard"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  demo:
+    <<: *pulseguard-python
+    command: ["python", "-m", "uvicorn", "--app-dir", "demo-app", "main:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "127.0.0.1:${PULSEGUARD_DEMO_PORT:-8001}:8001"
+    environment:
+      - PULSEGUARD_SENTRY_DSN
+      - PULSEGUARD_SENTRY_ENVIRONMENT
+      - PULSEGUARD_SECURITY_INGEST_KEY
+      - PULSEGUARD_SECURITY_MONITOR_ID
+      - PULSEGUARD_SECURITY_API_ORIGIN=http://api:8000
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8001/openapi.json', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  api:
+    <<: *pulseguard-python
+    depends_on:
+      db:
+        condition: service_healthy
+      demo:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PULSEGUARD_API_PORT:-8000}:8000"
+    environment:
+      - PULSEGUARD_DATABASE_URL=postgresql+asyncpg://pulseguard@db:5432/pulseguard
+      - PGPASSWORD=${PULSEGUARD_POSTGRES_PASSWORD:-pulseguard-local}
+      - PULSEGUARD_ALLOWED_URLS=${PULSEGUARD_ALLOWED_URLS:-http://demo:8001/health,http://demo:8001/unavailable}
+      - PULSEGUARD_JWT_SECRET
+      - PULSEGUARD_SENTRY_ORG
+      - PULSEGUARD_SENTRY_PROJECT
+      - PULSEGUARD_SENTRY_REGION
+      - PULSEGUARD_SENTRY_USERNAME
+      - PULSEGUARD_SENTRY_MONITOR_ID
+      - PULSEGUARD_SENTRY_AUTH_TOKEN
+      - PULSEGUARD_SECURITY_USERNAME
+      - PULSEGUARD_SECURITY_MONITOR_ID
+      - PULSEGUARD_SECURITY_INGEST_KEY
+      - PULSEGUARD_OPENAI_API_KEY
+      - PULSEGUARD_OPENAI_MODEL
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/openapi.json', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+  dashboard:
+    build: ./frontend
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PULSEGUARD_DASHBOARD_PORT:-5173}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/api/openapi.json"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+
+volumes:
+  pulseguard-data:

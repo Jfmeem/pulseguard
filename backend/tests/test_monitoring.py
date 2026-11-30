@@ -15,7 +15,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import insert
 
-from backend.app.accounts import claim_existing, create_account
+from backend.app.accounts import claim_existing, create_account, run_command
 from backend.app.auth import TOKEN_AUDIENCE, TOKEN_ISSUER
 from backend.app.database import PROJECT_ROOT, make_engine, migration_connection
 from backend.app.incident_analysis import request_ai_interpretation
@@ -46,6 +46,31 @@ async def login(client: httpx.AsyncClient, username: str) -> dict[str, str]:
 
 
 class MonitoringTest(IsolatedAsyncioTestCase):
+    async def test_reset_password_preserves_monitor_ownership(self):
+        directory = self.enterContext(TemporaryDirectory())
+        path = (Path(directory) / "accounts.db").as_posix()
+        url = f"sqlite+aiosqlite:///{path}"
+        async with open_client(url) as (client, app):
+            async with app.state.monitoring.sessions() as session:
+                await create_account(session, "owner", TEST_PASSWORD)
+            original_headers = await login(client, "owner")
+            created = await client.post(
+                "/monitors", headers=original_headers, json={"name": "Existing monitor", "url": TARGET}
+            )
+            self.assertEqual(created.status_code, 201, created.text)
+
+            new_password = "replacement-test-passphrase"
+            with patch.dict("os.environ", {"PULSEGUARD_DATABASE_URL": url}):
+                await run_command("reset-password", "owner", new_password)
+
+            rejected = await client.post("/auth/token", data={"username": "owner", "password": TEST_PASSWORD})
+            self.assertEqual(rejected.status_code, 401)
+            accepted = await client.post("/auth/token", data={"username": "owner", "password": new_password})
+            self.assertEqual(accepted.status_code, 200, accepted.text)
+            headers = {"Authorization": "Bearer " + accepted.json()["access_token"]}
+            monitors = await client.get("/monitors", headers=headers)
+            self.assertEqual([item["id"] for item in monitors.json()], [created.json()["id"]])
+
     async def test_failures_and_recovery_keep_one_incident_across_restart(self):
         with TemporaryDirectory() as directory:
             path = (Path(directory) / "test.db").as_posix()

@@ -2,6 +2,26 @@
 
 PulseGuard checks API availability, records response times and HTTP results, and opens an incident when a monitor repeatedly fails. A separate demo API lets you reproduce an outage and recovery locally.
 
+## Start everything with Docker Compose
+
+Start Docker Desktop and stop any PulseGuard development servers already using ports `5173`, `8000`, and `8001`. In Command Prompt from the project folder, run:
+
+```cmd
+docker compose up --build --wait
+```
+
+Compose starts the dashboard, both APIs, and a PostgreSQL database. Create your account once in the Compose database, then sign in to the [dashboard](http://127.0.0.1:5173).
+
+```cmd
+docker compose exec api python -m backend.app.accounts create myuser
+```
+
+Add a monitor for `http://demo:8001/health` with expected status `200`. This is the demo API's address inside the Compose network. For outage tests, use [demo Swagger](http://127.0.0.1:8001/docs) from your browser. Compose stores its accounts and monitor history in a PostgreSQL volume. Your native development setup uses `pulseguard.db`.
+
+Run `docker compose down` to stop the services and keep their data. Optional integrations use the same environment variables documented below. Set them in the shell that runs Compose or in the ignored project `.env` file. To change the host ports, set `PULSEGUARD_DASHBOARD_PORT`, `PULSEGUARD_API_PORT`, or `PULSEGUARD_DEMO_PORT` before starting.
+
+GitHub Actions runs backend tests and a separate Compose smoke test on pushes to `main` and pull requests. The smoke test checks sign-in through the dashboard proxy, a demo outage, a security alert, and recovery.
+
 ## Open the dashboard
 
 Start the main API on port `8000` and the demo API on port `8001` using the commands below. In a third Command Prompt in the project folder, run these commands with Node.js 20.19+ or 22.12+ installed.
@@ -30,6 +50,12 @@ In the second window, create a local PulseGuard account and enter a password of 
 
 ```cmd
 .venv\Scripts\python.exe -m backend.app.accounts create myuser
+```
+
+If you forget your local PulseGuard password, reset it by username from the project folder. The command prompts you for a new password and keeps the account's monitor ownership.
+
+```cmd
+.venv\Scripts\python.exe -m backend.app.accounts reset-password myuser
 ```
 
 If you already created monitors before login was added, assign the unowned monitors and their history to your account. Run this only for the account that should own those monitors.

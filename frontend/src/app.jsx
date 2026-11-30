@@ -5,6 +5,7 @@ import { Brand, Empty, Notice, Pending } from './components.jsx'
 import { IncidentDetail, Incidents, MonitorDetail, Monitors, Overview, Security } from './pages.jsx'
 
 const TOKEN_KEY = 'pulseguard-session'
+const DEMO_ENDPOINT = import.meta.env.VITE_PULSEGUARD_DEMO_ENDPOINT || 'http://127.0.0.1:8001/health'
 const menu = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard, href: '#/' },
   { id: 'monitors', label: 'Monitors', icon: Server, href: '#/monitors' },
@@ -211,7 +212,7 @@ function AddMonitorDialog({ api, onClose, onCreated }) {
     <Notice error>{error}</Notice>
     <form className="form" onSubmit={submit}>
       <label>Monitor name<input name="name" placeholder="Demo API" autoFocus required maxLength={100} /></label>
-      <label>Endpoint URL<input name="url" type="url" placeholder="http://127.0.0.1:8001/health" required maxLength={2048} /><small>Use an endpoint from your backend’s monitoring allowlist.</small></label>
+      <label>Endpoint URL<input name="url" type="url" placeholder={DEMO_ENDPOINT} required maxLength={2048} /><small>Use an endpoint from your backend’s monitoring allowlist.</small></label>
       <div className="form-columns">
         <label>Expected HTTP status<input name="status" type="number" min="200" max="599" defaultValue="200" required /></label>
         <label>Check interval (seconds)<input name="interval" type="number" min="5" max="86400" defaultValue="30" required /></label>

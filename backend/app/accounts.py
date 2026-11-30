@@ -17,6 +17,14 @@ from .database import database_url, make_engine, migrate_database
 from .models import Monitor, MonitorOwnership, User
 
 
+async def hash_password(password: str) -> str:
+    if not PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH:
+        raise ValueError(
+            f"Use a password between {PASSWORD_MIN_LENGTH} and {PASSWORD_MAX_LENGTH} characters"
+        )
+    return await asyncio.to_thread(passwords.hash, password)
+
+
 async def create_account(session: AsyncSession, username: str, password: str) -> User:
     username = normalize_username(username)
     if not USERNAME_PATTERN.fullmatch(username):
@@ -24,19 +32,23 @@ async def create_account(session: AsyncSession, username: str, password: str) ->
             "Use 3 to 32 letters, numbers, periods, hyphens, or underscores, "
             "starting with a letter or number"
         )
-    if not PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH:
-        raise ValueError(
-            f"Use a password between {PASSWORD_MIN_LENGTH} and {PASSWORD_MAX_LENGTH} characters"
-        )
-
-    password_hash = await asyncio.to_thread(passwords.hash, password)
-    user = User(username=username, password_hash=password_hash)
+    user = User(username=username, password_hash=await hash_password(password))
     session.add(user)
     try:
         await session.commit()
     except IntegrityError as error:
         await session.rollback()
         raise ValueError("That username is already in use") from error
+    return user
+
+
+async def reset_password(session: AsyncSession, username: str, password: str) -> User:
+    user = await session.scalar(select(User).where(User.username == normalize_username(username)))
+    if user is None:
+        raise ValueError("Account not found")
+
+    user.password_hash = await hash_password(password)
+    await session.commit()
     return user
 
 
@@ -68,6 +80,9 @@ async def run_command(action: str, username: str, password: str = "") -> None:
             if action == "create":
                 user = await create_account(session, username, password)
                 print(f"Created account {user.username}.")
+            elif action == "reset-password":
+                user = await reset_password(session, username, password)
+                print(f"Reset password for {user.username}.")
             else:
                 count = await claim_existing(session, username)
                 print(f"Assigned {count} unowned monitor(s) to {normalize_username(username)}.")
@@ -77,12 +92,12 @@ async def run_command(action: str, username: str, password: str = "") -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Manage PulseGuard accounts")
-    parser.add_argument("action", choices=["create", "claim-existing"])
+    parser.add_argument("action", choices=["create", "reset-password", "claim-existing"])
     parser.add_argument("username")
     args = parser.parse_args()
     password = ""
-    if args.action == "create":
-        password = getpass("Password: ")
+    if args.action in ("create", "reset-password"):
+        password = getpass("New password: " if args.action == "reset-password" else "Password: ")
         if password != getpass("Repeat password: "):
             parser.error("Passwords must match")
     try:

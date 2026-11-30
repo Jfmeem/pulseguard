@@ -90,7 +90,8 @@ async def send_demo_login_failure(failure: DemoLoginFailure) -> DemoIngestResult
     if len(key.encode()) < 32 or not monitor_id.isascii() or not monitor_id.isdecimal():
         raise HTTPException(status_code=503, detail="Configure the security ingest key and monitor ID")
 
-    url = f"http://127.0.0.1:8000/monitors/{monitor_id}/security/events"
+    api_origin = getenv("PULSEGUARD_SECURITY_API_ORIGIN", "http://127.0.0.1:8000").rstrip("/")
+    url = f"{api_origin}/monitors/{monitor_id}/security/events"
     event = {
         "event_id": str(uuid4()),
         "event_type": "login_failed",
@@ -100,7 +101,7 @@ async def send_demo_login_failure(failure: DemoLoginFailure) -> DemoIngestResult
         async with httpx.AsyncClient(timeout=3, trust_env=False, follow_redirects=False) as client:
             response = await client.post(url, headers={"X-PulseGuard-Ingest-Key": key}, json=event)
     except httpx.RequestError:
-        raise HTTPException(status_code=502, detail="Could not reach the PulseGuard API on port 8000") from None
+        raise HTTPException(status_code=502, detail="Could not reach the PulseGuard API") from None
 
     if response.status_code != 200:
         raise HTTPException(status_code=502, detail="PulseGuard rejected the event. Check the monitor ID and ingest key")
