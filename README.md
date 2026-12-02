@@ -147,14 +147,18 @@ The demo sends error events with stack traces. Its Sentry configuration excludes
    $env:PULSEGUARD_SENTRY_REGION = 'us'
    $env:PULSEGUARD_SENTRY_USERNAME = 'myuser'
    $env:PULSEGUARD_SENTRY_MONITOR_ID = '1'
+   $env:PULSEGUARD_SENTRY_SERVICE = 'pulseguard-demo'
+   $env:PULSEGUARD_SENTRY_ENVIRONMENT = 'development'
    $env:PULSEGUARD_SENTRY_AUTH_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Paste your Sentry read token' -AsSecureString)).Password
    .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --port 8000
    ```
 
-4. Sign in to PulseGuard again and run `POST /monitors/{monitor_id}/sentry/sync`. The response shows how many events were imported, already saved, or skipped as invalid. Use `GET /monitors/{monitor_id}/sentry/events` to see the events saved for that monitor.
+4. Sign in to PulseGuard again and run `POST /monitors/{monitor_id}/sentry/sync` or click **Sync Sentry** on the monitor. Check the counts for new events, already-saved events, verified historical events, and unmatched or invalid events. Use `GET /monitors/{monitor_id}/sentry/events` to see the stored event IDs and their source tags. Repeat the sync to confirm the same event ID appears only once.
 5. To see an error alongside failed checks, open a demo incident using the incident walkthrough. While the incident is open, trigger `POST /demo/sentry-error` on port `8001`. Once the error appears in Sentry, sync again and open `GET /incidents/{incident_id}/timeline` on port `8000`.
 
-Each sync reads up to five pages of errors from the previous 24 hours. The integration maps one Sentry project to one PulseGuard monitor. The timeline orders checks and imported errors by time and includes Sentry errors that occurred between the incident's first failed check and its recovery. For an open incident, it includes errors through the current time. PulseGuard stores event summaries and Sentry issue IDs. Sentry holds the full stack traces.
+Each sync reads up to five pages of errors from the previous 24 hours. One Sentry project is mapped to one PulseGuard monitor. Import requires both the `service` and `environment` tags to match the configured values. The defaults match the demo SDK's `pulseguard-demo` service and `development` environment. Match the environment on both services if you override it. In Docker, set the variables in the PowerShell session that runs `docker compose up --build --wait`.
+
+The timeline and briefing include matching events from the incident's first failure through recovery, or through the current time if the incident is still open. Treat those events as leads to investigate. Older imported events with unverified tags stay in monitor history. A matching event can be verified on a subsequent sync if Sentry still returns it. PulseGuard stores summaries and issue IDs. Sentry holds the full stack traces.
 
 ## Test a repeated failed-login alert
 

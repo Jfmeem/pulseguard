@@ -400,7 +400,7 @@ class MonitoringTest(IsolatedAsyncioTestCase):
                 timeline = (await client.get("/incidents/1")).json()
                 self.assertEqual(timeline["checks"][0]["status_code"], 503)
 
-    async def test_sentry_sync_deduplicates_events_and_scopes_timeline_by_owner_and_time(self):
+    async def test_sentry_sync_verifies_identity_and_scopes_timeline_by_owner_and_time(self):
         directory = self.enterContext(TemporaryDirectory())
         path = (Path(directory) / "sentry.db").as_posix()
         async with open_client(f"sqlite+aiosqlite:///{path}") as (client, app):
@@ -426,17 +426,27 @@ class MonitoringTest(IsolatedAsyncioTestCase):
                         monitor_id=monitor_id, checked_at=started + delta,
                         status_code=code, is_healthy=code == 200,
                     ))
+                session.add_all([
+                    SentryEvent(
+                        monitor_id=monitor_id, event_id=event_id * 32, occurred_at=started + delta,
+                        project="python-fastapi", title="Legacy error",
+                    )
+                    for event_id, delta in (("b", 5), ("d", 6))
+                ])
             timeline_url = f"/incidents/{incident.id}/timeline"
             import_url = f"/monitors/{monitor_id}/sentry/sync"
             events_url = f"/monitors/{monitor_id}/sentry/events"
             denied = await client.get(timeline_url, headers=viewer)
             self.assertEqual(denied.status_code, 404)
+            initial_evidence = (await client.get(timeline_url, headers=owner)).json()
+            self.assertEqual([entry["source"] for entry in initial_evidence], ["health_check"] * 3)
 
-            def sentry_event(event_id, delta):
+            def sentry_event(event_id, delta, *, service="pulseguard-demo", environment="development"):
                 return {
                     "eventID": event_id, "title": "PulseGuard demo exception", "groupID": "101",
                     "metadata": {"type": "RuntimeError"},
                     "dateCreated": datetime.fromtimestamp(started + delta, UTC).isoformat(),
+                    "tags": [{"key": "service", "value": service}, {"key": "environment", "value": environment}],
                     "request": {"data": "unused-raw-request"},
                 }
 
@@ -453,7 +463,12 @@ class MonitoringTest(IsolatedAsyncioTestCase):
                     return httpx.Response(200, json=[sentry_event("B" * 32, 5), sentry_event("c" * 32, 61)])
                 return httpx.Response(
                     200,
-                    json=[sentry_event("a" * 32, -1), sentry_event("b" * 32, 5), {"invalid": True}],
+                    json=[
+                        sentry_event("a" * 32, -1), sentry_event("b" * 32, 5), {"invalid": True},
+                        sentry_event("e" * 32, 5, service="other-service"),
+                        sentry_event("f" * 32, 5, environment="production"),
+                        {**sentry_event("1" * 32, 5), "tags": []},
+                    ],
                     headers={"Link": '<https://untrusted.invalid/elsewhere?cursor=page-two>; rel="next"; results="true"'},
                 )
 
@@ -471,26 +486,34 @@ class MonitoringTest(IsolatedAsyncioTestCase):
                 fetch.assert_not_called()
 
                 self.assertEqual((await client.post(import_url, headers=owner)).status_code, 503)
-                self.assertEqual((await client.get(events_url, headers=owner)).json(), [])
+                before = (await client.get(events_url, headers=owner)).json()
+                self.assertEqual(len(before), 2)
+                self.assertTrue(all(event["service"] is None for event in before))
 
                 rate_limited = False
                 responses = await asyncio.gather(*(client.post(import_url, headers=owner) for _ in range(2)))
                 self.assertTrue(all(response.status_code == 200 for response in responses), responses)
                 counts = [response.json() for response in responses]
-                self.assertEqual(sorted(result["imported"] for result in counts), [0, 3])
+                self.assertEqual(sorted(result["imported"] for result in counts), [0, 2])
+                self.assertEqual(sorted(result["verified_existing"] for result in counts), [0, 1])
                 self.assertEqual(sorted(result["already_saved"] for result in counts), [0, 3])
                 self.assertTrue(all(result["skipped_invalid"] == 1 and not result["has_more"] for result in counts))
+                self.assertTrue(all(result["skipped_unmatched"] == 3 for result in counts))
 
             self.assertEqual((await client.get(events_url, headers=viewer)).status_code, 404)
             events = await client.get(events_url, headers=owner)
-            self.assertEqual([event["event_id"] for event in events.json()], ["c" * 32, "b" * 32, "a" * 32])
+            self.assertEqual([event["event_id"] for event in events.json()], ["c" * 32, "d" * 32, "b" * 32, "a" * 32])
             self.assertNotIn("unused-raw-request", events.text)
             evidence = (await client.get(timeline_url, headers=owner)).json()
             self.assertEqual([entry["source"] for entry in evidence], ["health_check", "sentry", "health_check", "health_check"])
             self.assertEqual(evidence[1]["event"]["event_id"], "b" * 32)
+            self.assertEqual(evidence[1]["event"]["service"], "pulseguard-demo")
+            self.assertEqual(evidence[1]["event"]["environment"], "development")
             self.assertEqual(evidence[-1]["check"]["status_code"], 200)
             page = (await client.get(f"{timeline_url}?limit=2&offset=1", headers=owner)).json()
             self.assertEqual(page, evidence[1:3])
+            briefing = await client.post(f"/incidents/{incident.id}/analysis", headers=owner)
+            self.assertEqual(briefing.json()["facts"]["sentry_errors"], 1)
 
     async def test_security_ingest_deduplicates_and_alerts_within_rolling_window(self):
         directory = self.enterContext(TemporaryDirectory())
@@ -611,6 +634,7 @@ class MonitoringTest(IsolatedAsyncioTestCase):
                     SentryEvent(
                         monitor_id=monitor_id, event_id="a" * 32, occurred_at=start + 60,
                         project="demo-project", title="application-private-text", exception_type="RuntimeError",
+                        service="pulseguard-demo", environment="development",
                     ),
                     SentryEvent(
                         monitor_id=other_id, event_id="b" * 32, occurred_at=start + 70,

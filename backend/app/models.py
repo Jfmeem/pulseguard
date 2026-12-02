@@ -73,6 +73,8 @@ class SentryEvent(Base):
     exception_type: Mapped[str | None] = mapped_column(String(120))
     issue_id: Mapped[str | None] = mapped_column(String(32))
     project: Mapped[str] = mapped_column(String(128))
+    service: Mapped[str | None] = mapped_column(String(128))
+    environment: Mapped[str | None] = mapped_column(String(128))
 
     __table_args__ = (
         UniqueConstraint("monitor_id", "event_id", name="uq_sentry_events_monitor_event"),

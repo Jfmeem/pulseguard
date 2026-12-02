@@ -6,6 +6,7 @@ from os import getenv
 from typing import Any
 
 import httpx
+from sqlalchemy import or_, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +28,8 @@ class SentrySettings:
     monitor_id: int
     host: str
     token: str = field(repr=False)
+    service: str
+    environment: str
 
     @classmethod
     def from_environment(cls) -> "SentrySettings":
@@ -35,6 +38,8 @@ class SentrySettings:
         username = getenv("PULSEGUARD_SENTRY_USERNAME", "").strip().lower()
         monitor = getenv("PULSEGUARD_SENTRY_MONITOR_ID", "").strip()
         token = getenv("PULSEGUARD_SENTRY_AUTH_TOKEN", "").strip()
+        service = getenv("PULSEGUARD_SENTRY_SERVICE", "pulseguard-demo").strip()
+        environment = getenv("PULSEGUARD_SENTRY_ENVIRONMENT", "development").strip()
         host = REGIONAL_HOSTS.get(getenv("PULSEGUARD_SENTRY_REGION", "us").strip().lower())
         if not all((organization, project, username, monitor, token)):
             raise ValueError("Configure the Sentry organization, project, username, monitor ID, and read token")
@@ -44,7 +49,9 @@ class SentrySettings:
             raise ValueError("PULSEGUARD_SENTRY_MONITOR_ID must be a valid PulseGuard monitor ID")
         if host is None:
             raise ValueError("PULSEGUARD_SENTRY_REGION must be us or de")
-        return cls(organization, project, username, int(monitor), host, token)
+        if not 1 <= len(service) <= 128 or not 1 <= len(environment) <= 128:
+            raise ValueError("Configure a Sentry service and environment of 1 to 128 characters")
+        return cls(organization, project, username, int(monitor), host, token, service, environment)
 
 
 class SentryRequestError(Exception):
@@ -143,20 +150,48 @@ def event_row(raw: Any, settings: SentrySettings) -> dict[str, Any] | None:
     }
 
 
+def matches_identity(raw: dict[str, Any], settings: SentrySettings) -> bool:
+    tags = raw.get("tags")
+    if not isinstance(tags, list):
+        return False
+    for key, expected in (("service", settings.service), ("environment", settings.environment)):
+        values = [tag.get("value") for tag in tags if isinstance(tag, dict) and tag.get("key") == key]
+        if not values or any(value != expected for value in values):
+            return False
+    return True
+
+
 async def save_project_events(
     session: AsyncSession, settings: SentrySettings, events: list[Any], has_more: bool
 ) -> SentrySyncRead:
     rows = {}
-    skipped = 0
+    skipped_invalid = skipped_unmatched = 0
     for event in events:
         row = event_row(event, settings)
         if row is None:
-            skipped += 1
-        else:
-            rows.setdefault(row["event_id"], row)
+            skipped_invalid += 1
+            continue
+        if not matches_identity(event, settings):
+            skipped_unmatched += 1
+            continue
+        row.update(service=settings.service, environment=settings.environment)
+        rows.setdefault(row["event_id"], row)
 
-    imported = 0
+    imported = verified_existing = 0
     if rows:
+        # Revalidate existing rows only when the provider returns the same event with matching tags.
+        verified = await session.scalars(
+            update(SentryEvent)
+            .where(
+                SentryEvent.monitor_id == settings.monitor_id,
+                SentryEvent.project == settings.project,
+                SentryEvent.event_id.in_(rows),
+                or_(SentryEvent.service.is_(None), SentryEvent.environment.is_(None)),
+            )
+            .values(service=settings.service, environment=settings.environment)
+            .returning(SentryEvent.id)
+        )
+        verified_existing = len(verified.all())
         insert = postgres_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
         statement = (
             insert(SentryEvent)
@@ -168,7 +203,9 @@ async def save_project_events(
 
     return SentrySyncRead(
         imported=imported,
-        already_saved=len(rows) - imported,
-        skipped_invalid=skipped,
+        already_saved=len(rows) - imported - verified_existing,
+        skipped_invalid=skipped_invalid,
+        skipped_unmatched=skipped_unmatched,
+        verified_existing=verified_existing,
         has_more=has_more,
     )

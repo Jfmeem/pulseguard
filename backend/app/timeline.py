@@ -14,6 +14,15 @@ def evidence_end(incident: Incident) -> float:
     return incident.resolved_at if incident.resolved_at is not None else time()
 
 
+def sentry_evidence_filter(incident: Incident, ends_at: float):
+    return and_(
+        SentryEvent.monitor_id == incident.monitor_id,
+        SentryEvent.occurred_at.between(incident.started_at, ends_at),
+        SentryEvent.service.is_not(None),
+        SentryEvent.environment.is_not(None),
+    )
+
+
 async def incident_evidence(
     session: AsyncSession, incident: Incident, limit: int, offset: int
 ) -> list[IncidentEvidence]:
@@ -27,8 +36,7 @@ async def incident_evidence(
         MonitorCheck.checked_at.between(incident.started_at, ends_at),
     )
     errors = select(literal("sentry"), SentryEvent.id, SentryEvent.occurred_at).where(
-        SentryEvent.monitor_id == incident.monitor_id,
-        SentryEvent.occurred_at.between(incident.started_at, ends_at),
+        sentry_evidence_filter(incident, ends_at),
     )
     alerts = select(literal("security_alert"), SecurityAlert.id, SecurityAlert.triggered_at).where(
         SecurityAlert.monitor_id == incident.monitor_id,

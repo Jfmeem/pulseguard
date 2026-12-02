@@ -7,9 +7,9 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .models import Incident, MonitorCheck, SecurityAlert, SentryEvent
+from .models import Incident, MonitorCheck, SecurityAlert
 from .schemas import AIInterpretation, CheckErrorCount, FailedStatusCount, IncidentAnalysis, IncidentFacts
-from .timeline import evidence_end
+from .timeline import evidence_end, sentry_evidence_filter
 
 OPENAI_URL = "https://api.openai.com/v1/responses"
 DEFAULT_MODEL = "gpt-4.1-mini"
@@ -45,8 +45,7 @@ async def build_incident_analysis(session: AsyncSession, incident: Incident) -> 
             errors[error] += count
 
     sentry_count = select(func.count()).where(
-        SentryEvent.monitor_id == incident.monitor_id,
-        SentryEvent.occurred_at.between(incident.started_at, ends_at),
+        sentry_evidence_filter(incident, ends_at),
     ).scalar_subquery()
     alert_count = select(func.count()).where(
         SecurityAlert.monitor_id == incident.monitor_id,

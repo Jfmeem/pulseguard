@@ -2,10 +2,12 @@ import { Activity, ChevronDown, CircleAlert, Plus, Radio, Server } from 'lucide-
 
 const timeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' })
 const dateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+const evidenceDateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' })
 const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
 
 export const formatTime = (iso) => (iso ? timeFormat.format(new Date(iso)) : '—')
 export const formatDate = (iso) => (iso ? dateFormat.format(new Date(iso)) : '—')
+export const formatEvidenceDate = (iso) => evidenceDateFormat.format(new Date(iso))
 export const formatNumber = (number) => numberFormat.format(number)
 export function monitorStatus(monitor) {
   if (monitor.state === 'archived') return 'Archived'

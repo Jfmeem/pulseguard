@@ -5,7 +5,7 @@ import {
 import { useApiData } from './api.js'
 import {
   AddMonitorButton, CardHeading, Empty, Notice, PageHeading, Pager, Pending, Select, Status,
-  formatDate, formatNumber, formatTime, monitorStatus,
+  formatDate, formatEvidenceDate, formatNumber, formatTime, monitorStatus,
 } from './components.jsx'
 import { MonitorFormDialog, MonitorStateDialog } from './monitor-controls.jsx'
 
@@ -162,7 +162,10 @@ function CheckRows({ records }) {
 function SentryRows({ records }) {
   return <ul className="record-list">{records.map((event) => <li key={event.event_id}>
     <span className="record-icon violet"><CircleAlert size={17} /></span>
-    <div className="record-main"><strong>{event.title}</strong><span>{event.exception_type || event.project} · {formatDate(event.occurred_at)}</span></div>
+    <div className="record-main">
+      <strong>{event.title}</strong>
+      <span>{event.service && event.environment ? `${event.service} / ${event.environment}` : 'Service or environment unverified'} · {formatEvidenceDate(event.occurred_at)}</span>
+    </div>
   </li>)}</ul>
 }
 
@@ -191,7 +194,7 @@ export function MonitorDetail({ id, api, revision, refresh }) {
       const response = await api(`${prefix}/${action}`, { method: 'POST' })
       setNotice(action === 'checks'
         ? { message: `Health check recorded · ${resultLabel(response)}`, error: !response.is_healthy }
-        : { message: `Sentry import complete · ${response.imported} added, ${response.already_saved} already saved${response.has_more ? '. More events exist in Sentry.' : ''}` })
+        : { message: `Sentry sync · ${response.imported} added, ${response.verified_existing} verified from history, ${response.already_saved} already saved, ${response.skipped_unmatched} unmatched, ${response.skipped_invalid} invalid.${response.has_more ? ' More events exist in Sentry.' : ''}` })
       refresh()
     } catch (error) {
       setNotice({ message: error.message, error: true })
@@ -273,8 +276,8 @@ function Timeline({ entries }) {
     const key = `${entry.source}-${check?.id ?? event?.event_id ?? alert.id}`
     return <li key={key}>
       <span className={`record-icon ${tone}`}><Icon size={17} /></span>
-      <div className="record-main"><span>{label}</span><strong>{detail}</strong></div>
-      <time dateTime={entry.occurred_at}>{formatDate(entry.occurred_at)}</time>
+      <div className="record-main"><span>{label}</span><strong>{detail}</strong>{event && <span>{event.service} / {event.environment}</span>}</div>
+      <time dateTime={entry.occurred_at}>{formatEvidenceDate(entry.occurred_at)}</time>
     </li>
   })}</ol>
 }
@@ -302,7 +305,7 @@ export function IncidentDetail({ id, api, revision, monitors }) {
       </section>
       <div className="detail-grid incident-grid">
         <section className="card">
-          <CardHeading title="Evidence timeline" /><Notice error>{timeline.error}</Notice>
+          <CardHeading title="Evidence timeline" subtitle="Events are grouped by monitor and time. Investigate them as separate leads." /><Notice error>{timeline.error}</Notice>
           {timeline.loading && !timeline.data ? <Pending /> : timeline.data?.length
             ? <Timeline entries={timeline.data} /> : <Empty icon={Timer} title="No evidence on this page" />}
           {timeline.data && <Pager offset={offset} limit={PAGE_SIZE} count={timeline.data.length} setOffset={setOffset} />}

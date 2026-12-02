@@ -113,12 +113,16 @@ class SentryEventRead(BaseModel):
     exception_type: str | None
     issue_id: str | None
     project: str
+    service: str | None
+    environment: str | None
 
 
 class SentrySyncRead(BaseModel):
     imported: int
     already_saved: int
     skipped_invalid: int
+    skipped_unmatched: int
+    verified_existing: int
     has_more: bool
 
 
