@@ -2,6 +2,7 @@
 
 import json
 from os import getenv
+from time import sleep
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -10,11 +11,13 @@ DASHBOARD = f"http://127.0.0.1:{getenv('PULSEGUARD_DASHBOARD_PORT', '5173')}"
 DEMO = f"http://127.0.0.1:{getenv('PULSEGUARD_DEMO_PORT', '8001')}"
 
 
-def request(method, url, *, token=None, payload=None, form=None):
+def request(method, url, *, token=None, demo_key=None, payload=None, form=None, expected_error=None):
     headers = {"Accept": "application/json"}
     data = None
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if demo_key:
+        headers["X-PulseGuard-Demo-Key"] = demo_key
     if payload is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload).encode()
@@ -23,12 +26,18 @@ def request(method, url, *, token=None, payload=None, form=None):
         data = urlencode(form).encode()
     try:
         with urlopen(Request(url, data=data, headers=headers, method=method), timeout=10) as response:
+            if expected_error is not None:
+                raise AssertionError(f"{method} {url} unexpectedly returned {response.status}")
             return json.load(response)
     except HTTPError as error:
+        if error.code == expected_error:
+            return json.load(error)
         raise AssertionError(f"{method} {url} returned {error.code}: {error.read().decode()}") from error
 
 
 def main():
+    demo_key = getenv("PULSEGUARD_DEMO_CONTROL_KEY")
+    assert demo_key and len(demo_key.encode()) >= 32, "Set the smoke-test demo control key"
     with urlopen(DASHBOARD, timeout=10) as response:
         assert b"<title>PulseGuard Dashboard</title>" in response.read()
 
@@ -37,8 +46,11 @@ def main():
     })
     token = login["access_token"]
 
-    def api(method, path, *, payload=None):
-        return request(method, f"{DASHBOARD}/api{path}", token=token, payload=payload)
+    def api(method, path, **options):
+        return request(method, f"{DASHBOARD}/api{path}", token=token, **options)
+
+    def demo(method, path, **options):
+        return request(method, f"{DEMO}{path}", demo_key=demo_key, **options)
 
     assert api("GET", "/auth/me")["username"] == "compose-ci"
     monitor = api("POST", "/monitors", payload={
@@ -48,7 +60,8 @@ def main():
     prefix = f"/monitors/{monitor_id}"
     assert api("POST", f"{prefix}/checks")["status_code"] == 200
 
-    request("PUT", f"{DEMO}/health/status", payload={"healthy": False})
+    request("PUT", f"{DEMO}/health/status", payload={"healthy": False}, expected_error=401)
+    demo("PUT", "/health/status", payload={"healthy": False})
     try:
         for _ in range(2):
             check = api("POST", f"{prefix}/checks")
@@ -58,11 +71,11 @@ def main():
         incident_id = incidents[0]["id"]
 
         for _ in range(5):
-            receipt = request("POST", f"{DEMO}/demo/security/failure", payload={"source": "compose-smoke"})
+            receipt = demo("POST", "/demo/security/failure", payload={"source": "compose-smoke"})
             assert receipt["recorded"]
         assert receipt["alert_id"] is not None
     finally:
-        request("PUT", f"{DEMO}/health/status", payload={"healthy": True})
+        demo("PUT", "/health/status", payload={"healthy": True})
 
     recovery = api("POST", f"{prefix}/checks")
     assert recovery["status_code"] == 200 and recovery["is_healthy"]
@@ -74,7 +87,34 @@ def main():
     ]
     briefing = api("POST", f"/incidents/{incident_id}/analysis", payload={"use_ai": False})
     assert briefing["facts"]["failed_checks"] == 2 and briefing["facts"]["security_alerts"] == 1
-    print("Compose passed dashboard access, failure detection, security alerts, and incident recovery.")
+
+    paused = api("PATCH", f"{prefix}/state", payload={"state": "paused"})
+    assert paused["state"] == "paused"
+    edited = api("PUT", prefix, payload={
+        "name": "Edited Compose demo", "url": "http://demo:8001/health", "expected_status": 200, "interval_seconds": 5,
+    })
+    assert edited["name"] == "Edited Compose demo" and edited["interval_seconds"] == 5
+    api("POST", f"{prefix}/checks", expected_error=409)
+    before = api("GET", f"{prefix}/checks")
+    sleep(6)
+    assert api("GET", f"{prefix}/checks") == before, "The paused monitor recorded a scheduled check"
+
+    assert api("PATCH", f"{prefix}/state", payload={"state": "active"})["state"] == "active"
+    for _ in range(30):
+        after = api("GET", f"{prefix}/checks")
+        if len(after) > len(before):
+            assert after[0]["is_healthy"]
+            break
+        sleep(0.5)
+    else:
+        raise AssertionError("No scheduled check was recorded after resuming")
+
+    assert api("PATCH", f"{prefix}/state", payload={"state": "archived"})["state"] == "archived"
+    api("POST", f"{prefix}/checks", expected_error=409)
+    api("PATCH", f"{prefix}/state", payload={"state": "active"}, expected_error=409)
+    assert api("GET", f"{prefix}/checks")[-len(before):] == before
+    assert api("GET", f"/incidents/{incident_id}")["incident"]["status"] == "resolved"
+    print("Compose passed demo authorization, incident recovery, security alerts, and monitor edit, pause, resume, and archive.")
 
 
 if __name__ == "__main__":

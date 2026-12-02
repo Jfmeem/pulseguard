@@ -13,14 +13,15 @@ import httpx
 import jwt
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import insert
+from sqlalchemy import insert, text
 
 from backend.app.accounts import claim_existing, create_account, run_command
-from backend.app.auth import TOKEN_AUDIENCE, TOKEN_ISSUER
+from backend.app.auth import LOGIN_ATTEMPTS, LOGIN_WINDOW_SECONDS, TOKEN_AUDIENCE, TOKEN_ISSUER
 from backend.app.database import PROJECT_ROOT, make_engine, migration_connection
 from backend.app.incident_analysis import request_ai_interpretation
 from backend.app.main import create_app
 from backend.app.models import Incident, Monitor, MonitorCheck, SecurityAlert, SentryEvent
+from backend.app.monitoring import MonitoringService
 from backend.app.schemas import CheckResult
 from backend.app.sentry_events import fetch_project_events
 
@@ -53,7 +54,9 @@ class MonitoringTest(IsolatedAsyncioTestCase):
         async with open_client(url) as (client, app):
             async with app.state.monitoring.sessions() as session:
                 await create_account(session, "owner", TEST_PASSWORD)
+                await create_account(session, "other", TEST_PASSWORD)
             original_headers = await login(client, "owner")
+            other_headers = await login(client, "other")
             created = await client.post(
                 "/monitors", headers=original_headers, json={"name": "Existing monitor", "url": TARGET}
             )
@@ -63,6 +66,9 @@ class MonitoringTest(IsolatedAsyncioTestCase):
             with patch.dict("os.environ", {"PULSEGUARD_DATABASE_URL": url}):
                 await run_command("reset-password", "owner", new_password)
 
+            revoked = await client.get("/auth/me", headers=original_headers)
+            self.assertEqual(revoked.status_code, 401)
+            self.assertEqual((await client.get("/auth/me", headers=other_headers)).status_code, 200)
             rejected = await client.post("/auth/token", data={"username": "owner", "password": TEST_PASSWORD})
             self.assertEqual(rejected.status_code, 401)
             accepted = await client.post("/auth/token", data={"username": "owner", "password": new_password})
@@ -70,6 +76,182 @@ class MonitoringTest(IsolatedAsyncioTestCase):
             headers = {"Authorization": "Bearer " + accepted.json()["access_token"]}
             monitors = await client.get("/monitors", headers=headers)
             self.assertEqual([item["id"] for item in monitors.json()], [created.json()["id"]])
+
+    async def test_monitor_edit_validates_settings_and_owner(self):
+        directory = self.enterContext(TemporaryDirectory())
+        path = (Path(directory) / "monitor-edit.db").as_posix()
+        with patch.object(MonitoringService, "schedule", new_callable=AsyncMock):
+            async with open_client(f"sqlite+aiosqlite:///{path}") as (client, app):
+                async with app.state.monitoring.sessions() as session:
+                    await create_account(session, "owner", TEST_PASSWORD)
+                    await create_account(session, "viewer", TEST_PASSWORD)
+                owner = await login(client, "owner")
+                viewer = await login(client, "viewer")
+                settings = {"name": "Original", "url": TARGET, "expected_status": 200, "interval_seconds": 3600}
+                created = await client.post("/monitors", headers=owner, json=settings)
+                self.assertEqual(created.status_code, 201, created.text)
+                prefix = f"/monitors/{created.json()['id']}"
+                changes = {**settings, "name": " Updated ", "interval_seconds": 60}
+                self.assertEqual((await client.put(prefix, headers=viewer, json=changes)).status_code, 404)
+                for state in ("paused", "active", "archived"):
+                    denied = await client.patch(prefix + "/state", headers=viewer, json={"state": state})
+                    self.assertEqual(denied.status_code, 404)
+                invalid_state = await client.patch(prefix + "/state", headers=owner, json={"state": "deleted"})
+                self.assertEqual(invalid_state.status_code, 422)
+                for invalid in ({"url": "http://example.invalid/health"}, {"interval_seconds": 1}, {"expected_status": 700}, {"state": "archived"}):
+                    rejected = await client.put(prefix, headers=owner, json={**changes, **invalid})
+                    self.assertEqual(rejected.status_code, 422)
+                self.assertEqual((await client.get(prefix, headers=owner)).json(), created.json())
+
+                with patch("backend.app.monitoring.check_endpoint", new_callable=AsyncMock) as probe:
+                    probe.return_value = CheckResult(url=TARGET, is_healthy=True, status_code=200)
+                    self.assertEqual((await client.post(prefix + "/checks", headers=owner)).status_code, 201)
+                old_history = (await client.get(prefix + "/checks", headers=owner)).json()
+
+                changed_target = "http://127.0.0.1:8001/unavailable"
+                updated = await client.put(prefix, headers=owner, json={**changes, "url": changed_target, "expected_status": 503})
+                self.assertEqual(updated.status_code, 200, updated.text)
+                record = updated.json()
+                self.assertEqual(record["name"], "Updated")
+                self.assertEqual(record["interval_seconds"], 60)
+                self.assertEqual(record["url"], changed_target)
+                self.assertEqual(record["expected_status"], 503)
+                self.assertIsNone(record["last_is_healthy"])
+                self.assertEqual((await client.get(prefix + "/checks", headers=owner)).json(), old_history)
+                self.assertEqual((await client.get("/monitors", headers=viewer)).json(), [])
+
+    async def test_paused_and_archived_monitors_stop_checks_and_keep_history(self):
+        directory = self.enterContext(TemporaryDirectory())
+        path = (Path(directory) / "monitor-state.db").as_posix()
+        with (
+            patch.object(MonitoringService, "schedule", new_callable=AsyncMock),
+            patch("backend.app.monitoring.check_endpoint", new_callable=AsyncMock) as probe,
+        ):
+            async with open_client(f"sqlite+aiosqlite:///{path}") as (client, app):
+                service = app.state.monitoring
+                async with service.sessions() as session:
+                    await create_account(session, "owner", TEST_PASSWORD)
+                client.headers.update(await login(client, "owner"))
+                settings = {"name": "Lifecycle", "url": TARGET, "interval_seconds": 3600}
+                created = (await client.post("/monitors", json=settings)).json()
+                monitor_id = created["id"]
+                prefix = f"/monitors/{monitor_id}"
+
+                probe.return_value = CheckResult(url=TARGET, status_code=503)
+                for _ in range(2):
+                    self.assertEqual((await client.post(prefix + "/checks")).status_code, 201)
+                incident = (await client.get("/incidents")).json()[0]
+                blocked_edit = await client.put(prefix, json={**settings, "expected_status": 503})
+                self.assertEqual(blocked_edit.status_code, 409)
+
+                paused = await client.patch(prefix + "/state", json={"state": "paused"})
+                self.assertEqual(paused.json()["state"], "paused")
+                self.assertEqual((await client.put(prefix, json={**settings, "name": "Paused name"})).status_code, 200)
+                self.assertEqual((await client.post(prefix + "/checks")).status_code, 409)
+                async with service.sessions.begin() as session:
+                    (await session.get(Monitor, monitor_id)).next_check_at = time() - 1
+                await service.check_due()
+                probe.assert_awaited_with(TARGET, 200)
+                self.assertEqual(probe.await_count, 2)
+                self.assertIsNone(await service.run(monitor_id, due_only=True))
+
+                resumed = await client.patch(prefix + "/state", json={"state": "active"})
+                self.assertEqual(resumed.json()["state"], "active")
+                probe.return_value = CheckResult(url=TARGET, is_healthy=True, status_code=200)
+                await service.check_due()
+                recovered = (await client.get(f"/incidents/{incident['id']}")).json()
+                self.assertEqual(recovered["incident"]["status"], "resolved")
+                self.assertEqual([check["status_code"] for check in recovered["checks"]], [503, 503, 200])
+
+                probe.return_value = CheckResult(url=TARGET, status_code=503)
+                for _ in range(2):
+                    self.assertEqual((await client.post(prefix + "/checks")).status_code, 201)
+                incidents = (await client.get("/incidents")).json()
+                self.assertEqual([item["status"] for item in incidents], ["open", "resolved"])
+                checks = (await client.get(prefix + "/checks")).json()
+                archived = await client.patch(prefix + "/state", json={"state": "archived"})
+                self.assertEqual(archived.json()["state"], "archived")
+                self.assertEqual((await client.patch(prefix + "/state", json={"state": "archived"})).status_code, 200)
+                for state in ("paused", "active"):
+                    self.assertEqual((await client.patch(prefix + "/state", json={"state": state})).status_code, 409)
+                self.assertEqual((await client.put(prefix, json=settings)).status_code, 409)
+                self.assertEqual((await client.post(prefix + "/checks")).status_code, 409)
+                self.assertEqual((await client.post(prefix + "/sentry/sync")).status_code, 409)
+                key = "test-ingest-key-" + "x" * 32
+                with patch.dict("os.environ", {
+                    "PULSEGUARD_SECURITY_USERNAME": "owner", "PULSEGUARD_SECURITY_MONITOR_ID": str(monitor_id),
+                    "PULSEGUARD_SECURITY_INGEST_KEY": key,
+                }):
+                    blocked = await client.post(prefix + "/security/events", headers={"X-PulseGuard-Ingest-Key": key}, json={
+                        "event_id": str(uuid4()), "source_fingerprint": "a" * 64,
+                    })
+                    self.assertEqual(blocked.status_code, 409)
+
+                async with service.sessions.begin() as session:
+                    (await session.get(Monitor, monitor_id)).next_check_at = time() - 1
+                await service.check_due()
+                self.assertEqual(probe.await_count, 5)
+                self.assertIsNone(await service.run(monitor_id, due_only=True))
+                self.assertEqual((await client.get(prefix + "/checks")).json(), checks)
+                self.assertEqual((await client.get("/incidents")).json(), incidents)
+                self.assertEqual((await client.get("/monitors")).json()[0]["state"], "archived")
+                summary = (await client.get("/dashboard/summary")).json()
+                self.assertEqual(summary["total_monitors"], 0)
+                self.assertEqual(summary["open_incidents"], 0)
+
+    async def test_pause_waits_for_an_in_flight_check(self):
+        directory = self.enterContext(TemporaryDirectory())
+        path = (Path(directory) / "monitor-race.db").as_posix()
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def check(*_):
+            started.set()
+            await finish.wait()
+            return CheckResult(url=TARGET, status_code=200, is_healthy=True)
+
+        with patch("backend.app.monitoring.check_endpoint", side_effect=check) as probe:
+            async with open_client(f"sqlite+aiosqlite:///{path}") as (client, app):
+                async with app.state.monitoring.sessions() as session:
+                    await create_account(session, "owner", TEST_PASSWORD)
+                client.headers.update(await login(client, "owner"))
+                created = await client.post("/monitors", json={"name": "Overlap", "url": TARGET, "interval_seconds": 3600})
+                prefix = f"/monitors/{created.json()['id']}"
+                in_flight = asyncio.create_task(client.post(prefix + "/checks"))
+                pause = None
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    pause = asyncio.create_task(client.patch(prefix + "/state", json={"state": "paused"}))
+                    with self.assertRaises(TimeoutError):
+                        await asyncio.wait_for(asyncio.shield(pause), timeout=0.1)
+                finally:
+                    finish.set()
+                    await asyncio.gather(*(task for task in (in_flight, pause) if task is not None))
+                self.assertEqual(in_flight.result().status_code, 201)
+                self.assertEqual(pause.result().json()["state"], "paused")
+                self.assertEqual((await client.post(prefix + "/checks")).status_code, 409)
+                probe.assert_awaited_once()
+
+    async def test_login_rate_limit_is_scoped_to_client_and_expires(self):
+        directory = self.enterContext(TemporaryDirectory())
+        path = (Path(directory) / "login-limit.db").as_posix()
+        async with open_client(f"sqlite+aiosqlite:///{path}") as (client, app):
+            async with app.state.monitoring.sessions() as session:
+                await create_account(session, "owner", TEST_PASSWORD)
+            valid = {"username": "owner", "password": TEST_PASSWORD}
+            with patch("backend.app.auth.monotonic", return_value=100) as clock:
+                for _ in range(LOGIN_ATTEMPTS):
+                    denied = await client.post("/auth/token", data={"username": "!", "password": "wrong"})
+                    self.assertEqual(denied.status_code, 401)
+                limited = await client.post("/auth/token", data=valid)
+                self.assertEqual(limited.status_code, 429)
+                self.assertEqual(limited.headers["Retry-After"], str(LOGIN_WINDOW_SECONDS))
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app, client=("192.0.2.10", 1234)), base_url="http://pulseguard.local",
+                ) as other_client:
+                    self.assertEqual((await other_client.post("/auth/token", data=valid)).status_code, 200)
+
+                clock.return_value += LOGIN_WINDOW_SECONDS
+                self.assertEqual((await client.post("/auth/token", data=valid)).status_code, 200)
 
     async def test_failures_and_recovery_keep_one_incident_across_restart(self):
         with TemporaryDirectory() as directory:
@@ -142,7 +324,7 @@ class MonitoringTest(IsolatedAsyncioTestCase):
             now = datetime.now(UTC)
             expired_token = jwt.encode(
                 {
-                    "sub": str(owner.id), "iss": TOKEN_ISSUER, "aud": TOKEN_AUDIENCE,
+                    "sub": str(owner.id), "ver": 0, "iss": TOKEN_ISSUER, "aud": TOKEN_AUDIENCE,
                     "iat": now - timedelta(hours=1), "exp": now - timedelta(minutes=1),
                 },
                 app.state.jwt_secret,
@@ -192,10 +374,11 @@ class MonitoringTest(IsolatedAsyncioTestCase):
 
                     await connection.run_sync(migrate_legacy)
                     now = time()
-                    await connection.execute(insert(Monitor).values(
-                        id=1, name="Legacy API", url=TARGET, expected_status=200, interval_seconds=3600,
-                        next_check_at=now + 3600, last_checked_at=now, last_is_healthy=False,
-                    ))
+                    await connection.execute(text(
+                        "INSERT INTO monitors (id, name, url, expected_status, interval_seconds, "
+                        "next_check_at, last_checked_at, last_is_healthy, failure_streak) "
+                        "VALUES (1, 'Legacy API', :url, 200, 3600, :next_at, :now, false, 0)"
+                    ), {"url": TARGET, "next_at": now + 3600, "now": now})
                     await connection.execute(insert(MonitorCheck).values(
                         monitor_id=1, checked_at=now, status_code=503, is_healthy=False,
                     ))
@@ -213,6 +396,7 @@ class MonitoringTest(IsolatedAsyncioTestCase):
                     self.assertEqual(await claim_existing(session, "owner"), 1)
                     self.assertEqual(await claim_existing(session, "other"), 0)
                 self.assertEqual((await client.get("/monitors/1")).json()["name"], "Legacy API")
+                self.assertEqual((await client.get("/monitors/1")).json()["state"], "active")
                 timeline = (await client.get("/incidents/1")).json()
                 self.assertEqual(timeline["checks"][0]["status_code"], 503)
 

@@ -9,12 +9,12 @@ from fastapi import FastAPI, HTTPException, Path, Query
 from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .auth import CurrentUser, router as auth_router, signing_key
+from .auth import CurrentUser, LoginRateLimiter, router as auth_router, signing_key
 from .database import database_url, make_engine, migrate_database
 from .dependencies import Monitoring, Session
 from .incident_analysis import DEFAULT_MODEL, build_incident_analysis, request_ai_interpretation
 from .models import Incident, Monitor, MonitorCheck, MonitorOwnership, SecurityAlert, SecurityEvent, SentryEvent
-from .monitoring import MonitoringService, check_endpoint
+from .monitoring import MonitorInactive, MonitoringService, check_endpoint
 from .schemas import (
     CheckRead,
     CheckRequest,
@@ -28,6 +28,7 @@ from .schemas import (
     IncidentStatus,
     MonitorCreate,
     MonitorRead,
+    MonitorStateUpdate,
     SecurityAlertRead,
     SecurityEventCreate,
     SecurityEventRead,
@@ -45,6 +46,7 @@ from .timeline import incident_evidence
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.jwt_secret = signing_key()
     app.state.password_checks = asyncio.Semaphore(2)
+    app.state.login_rate_limiter = LoginRateLimiter()
     engine = make_engine(app.state.database_url or database_url())
     try:
         await migrate_database(engine)
@@ -106,6 +108,52 @@ def create_app(url: str | None = None) -> FastAPI:
     async def get_monitor(monitor_id: EntityID, user: CurrentUser, session: Session):
         return await require_monitor(session, monitor_id, user.id)
 
+    @app.put("/monitors/{monitor_id}", response_model=MonitorRead)
+    async def update_monitor(
+        monitor_id: EntityID, settings: MonitorCreate, user: CurrentUser,
+        session: Session, monitoring: Monitoring,
+    ):
+        user_id = user.id
+        await session.close()
+        async with modify_owned_monitor(monitoring, monitor_id, user_id) as (monitor, write_session):
+            require_unarchived(monitor)
+            target_changed = settings.url != monitor.url or settings.expected_status != monitor.expected_status
+            if target_changed:
+                open_incident = await write_session.scalar(select(Incident.id).where(
+                    Incident.monitor_id == monitor.id, Incident.resolved_at.is_(None)
+                ))
+                if open_incident is not None:
+                    raise HTTPException(status_code=409, detail="Resolve the open incident before changing the target or expected status")
+                monitor.last_checked_at = None
+                monitor.last_is_healthy = None
+                monitor.failure_streak = 0
+                monitor.first_failed_at = None
+                monitor.next_check_at = time()
+            elif settings.interval_seconds != monitor.interval_seconds:
+                monitor.next_check_at = time() + settings.interval_seconds
+
+            for field, value in settings.model_dump().items():
+                setattr(monitor, field, value)
+        return monitor
+
+    @app.patch("/monitors/{monitor_id}/state", response_model=MonitorRead)
+    async def change_monitor_state(
+        monitor_id: EntityID, change: MonitorStateUpdate, user: CurrentUser,
+        session: Session, monitoring: Monitoring,
+    ):
+        user_id = user.id
+        await session.close()
+        async with modify_owned_monitor(monitoring, monitor_id, user_id) as (monitor, _):
+            if monitor.state != change.state:
+                require_unarchived(monitor)
+                monitor.state = change.state
+                if change.state == "active":
+                    monitor.next_check_at = time()
+                else:
+                    monitor.failure_streak = 0
+                    monitor.first_failed_at = None
+        return monitor
+
     @app.post("/monitors/{monitor_id}/checks", response_model=CheckRead, status_code=201)
     async def run_monitor_check(
         monitor_id: EntityID, user: CurrentUser, monitoring: Monitoring, session: Session
@@ -113,7 +161,10 @@ def create_app(url: str | None = None) -> FastAPI:
         await require_monitor(session, monitor_id, user.id)
         # Release the request's connection before the service opens its own sessions.
         await session.close()
-        check = await monitoring.run(monitor_id)
+        try:
+            check = await monitoring.run(monitor_id)
+        except MonitorInactive as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
         if check is None:
             raise HTTPException(status_code=404, detail="Monitor not found")
         return check
@@ -161,7 +212,8 @@ def create_app(url: str | None = None) -> FastAPI:
     async def sync_sentry_events(
         monitor_id: EntityID, user: CurrentUser, session: Session, monitoring: Monitoring
     ) -> SentrySyncRead:
-        await require_monitor(session, monitor_id, user.id)
+        user_id = user.id
+        require_unarchived(await require_monitor(session, monitor_id, user_id))
         try:
             settings = SentrySettings.from_environment()
         except ValueError as error:
@@ -176,6 +228,7 @@ def create_app(url: str | None = None) -> FastAPI:
             raise HTTPException(status_code=error.status_code, detail=str(error)) from None
 
         async with monitoring.write_lock, monitoring.sessions() as write_session:
+            require_unarchived(await require_monitor(write_session, monitor_id, user_id))
             return await save_project_events(write_session, settings, events, has_more)
 
     @app.get("/monitors/{monitor_id}/sentry/events", response_model=list[SentryEventRead], tags=["Sentry"])
@@ -311,16 +364,18 @@ def create_app(url: str | None = None) -> FastAPI:
         monitor_ids = owned_ids(user.id)
         open_incidents = (
             select(func.count())
-            .where(Incident.monitor_id.in_(monitor_ids), Incident.resolved_at.is_(None))
+            .select_from(Incident)
+            .join(Monitor, Incident.monitor_id == Monitor.id)
+            .where(Incident.monitor_id.in_(monitor_ids), Incident.resolved_at.is_(None), Monitor.state != "archived")
             .scalar_subquery()
         )
         query = select(
             func.count(),
-            func.count().filter(Monitor.last_is_healthy.is_(True)),
-            func.count().filter(Monitor.last_is_healthy.is_(False)),
-            func.count().filter(Monitor.last_is_healthy.is_(None)),
+            func.count().filter(Monitor.state == "active", Monitor.last_is_healthy.is_(True)),
+            func.count().filter(Monitor.state == "active", Monitor.last_is_healthy.is_(False)),
+            func.count().filter(Monitor.state == "active", Monitor.last_is_healthy.is_(None)),
             open_incidents,
-        ).where(Monitor.id.in_(monitor_ids))
+        ).where(Monitor.id.in_(monitor_ids), Monitor.state != "archived")
         total, healthy, unhealthy, pending, incidents = (await session.execute(query)).one()
         return DashboardSummary(
             total_monitors=total,
@@ -335,6 +390,19 @@ def create_app(url: str | None = None) -> FastAPI:
 
 def owned_ids(user_id: int) -> Select[tuple[int]]:
     return select(MonitorOwnership.monitor_id).where(MonitorOwnership.user_id == user_id)
+
+
+@asynccontextmanager
+async def modify_owned_monitor(
+    monitoring: MonitoringService, monitor_id: int, user_id: int,
+) -> AsyncIterator[tuple[Monitor, AsyncSession]]:
+    async with monitoring.lock_for(monitor_id), monitoring.write_lock, monitoring.sessions.begin() as session:
+        yield await require_monitor(session, monitor_id, user_id), session
+
+
+def require_unarchived(monitor: Monitor) -> None:
+    if monitor.state == "archived":
+        raise HTTPException(status_code=409, detail="This monitor is archived and its history is read-only")
 
 
 async def require_monitor(session: AsyncSession, monitor_id: int, user_id: int) -> Monitor:

@@ -1,12 +1,13 @@
 import { lazy, Suspense, useState } from 'react'
 import {
-  Activity, CheckCircle2, CircleAlert, FileText, Gauge, Server, ShieldAlert, Sparkles, Timer, WifiOff,
+  Activity, Archive, CheckCircle2, CircleAlert, FileText, Gauge, Pause, Pencil, Play, Server, ShieldAlert, Sparkles, Timer, WifiOff,
 } from 'lucide-react'
 import { useApiData } from './api.js'
 import {
   AddMonitorButton, CardHeading, Empty, Notice, PageHeading, Pager, Pending, Select, Status,
   formatDate, formatNumber, formatTime, monitorStatus,
 } from './components.jsx'
+import { MonitorFormDialog, MonitorStateDialog } from './monitor-controls.jsx'
 
 const CHECK_LIMIT = 30
 const PAGE_SIZE = 20
@@ -98,7 +99,8 @@ export function Overview({ api, revision, monitors, monitorList, addMonitor }) {
   const summary = useApiData(api, '/dashboard/summary', revision)
   const recent = useApiData(api, '/incidents?limit=5', revision)
   const [selected, setSelected] = useState('')
-  const monitorId = monitors.find((item) => String(item.id) === selected)?.id || monitors[0]?.id
+  const currentMonitors = monitors.filter((monitor) => monitor.state !== 'archived')
+  const monitorId = currentMonitors.find((item) => String(item.id) === selected)?.id || currentMonitors[0]?.id
   const counts = summary.data || {}
   return <>
     <PageHeading title="Overview"><AddMonitorButton onClick={addMonitor} /></PageHeading>
@@ -110,7 +112,7 @@ export function Overview({ api, revision, monitors, monitorList, addMonitor }) {
       <Metric label="Open incidents" value={counts.open_incidents} icon={CircleAlert} tone="red" />
     </div>
     <div className="overview-grid">
-      <ResponsePanel api={api} revision={revision} monitorId={monitorId} selector={monitorId && <MonitorSelect monitors={monitors} value={monitorId} onChange={setSelected} />} />
+      <ResponsePanel api={api} revision={revision} monitorId={monitorId} selector={monitorId && <MonitorSelect monitors={currentMonitors} value={monitorId} onChange={setSelected} />} />
       <section className="card incidents-panel">
         <CardHeading title="Recent incidents"><a className="card-link" href="#/incidents">View all</a></CardHeading>
         <Notice error>{recent.error}</Notice>
@@ -121,8 +123,8 @@ export function Overview({ api, revision, monitors, monitorList, addMonitor }) {
     </div>
     <section className="card endpoint-panel">
       <CardHeading title="Endpoints"><a className="card-link" href="#/monitors">All monitors</a></CardHeading>
-      {monitorList.loading && !monitorList.data ? <Pending>Loading monitors…</Pending> : monitors.length
-        ? <MonitorTable monitors={monitors.slice(0, 6)} />
+      {monitorList.loading && !monitorList.data ? <Pending>Loading monitors…</Pending> : currentMonitors.length
+        ? <MonitorTable monitors={currentMonitors.slice(0, 6)} />
         : <Empty title="No monitors yet" detail="Add an endpoint to start recording health checks." />}
     </section>
   </>
@@ -135,7 +137,7 @@ export function Monitors({ monitors, monitorList, addMonitor }) {
     <PageHeading title="Monitors"><AddMonitorButton onClick={addMonitor} /></PageHeading>
     <section className="card">
       <CardHeading title="Endpoints"><Select label="Filter monitor status" value={filter} onChange={(event) => setFilter(event.target.value)}>
-        {['All statuses', 'Healthy', 'Failing', 'Pending'].map((item) => <option key={item}>{item}</option>)}
+        {['All statuses', 'Healthy', 'Failing', 'Pending', 'Paused', 'Archived'].map((item) => <option key={item}>{item}</option>)}
       </Select></CardHeading>
       <Notice error>{monitorList.error}</Notice>
       {monitorList.loading && !monitorList.data ? <Pending>Loading monitors…</Pending> : shown.length
@@ -171,15 +173,25 @@ export function MonitorDetail({ id, api, revision, refresh }) {
   const errors = useApiData(api, `${prefix}/sentry/events?limit=12`, revision)
   const [busy, setBusy] = useState(null)
   const [notice, setNotice] = useState(null)
+  const [dialog, setDialog] = useState(null)
+  const state = monitor.data?.state
+  const checking = state === 'active'
+  const archived = state === 'archived'
+
+  function saved(message) {
+    setNotice({ message })
+    setDialog(null)
+    refresh()
+  }
 
   async function run(action) {
     setBusy(action)
     setNotice(null)
     try {
       const response = await api(`${prefix}/${action}`, { method: 'POST' })
-      setNotice({ message: action === 'checks'
-        ? `Health check recorded · ${resultLabel(response)}`
-        : `Sentry import complete · ${response.imported} added, ${response.already_saved} already saved${response.has_more ? '. More events exist in Sentry.' : ''}` })
+      setNotice(action === 'checks'
+        ? { message: `Health check recorded · ${resultLabel(response)}`, error: !response.is_healthy }
+        : { message: `Sentry import complete · ${response.imported} added, ${response.already_saved} already saved${response.has_more ? '. More events exist in Sentry.' : ''}` })
       refresh()
     } catch (error) {
       setNotice({ message: error.message, error: true })
@@ -190,7 +202,14 @@ export function MonitorDetail({ id, api, revision, refresh }) {
 
   return <>
     <PageHeading eyebrow={<a href="#/monitors">Monitors</a>} title={monitor.data?.name || 'Monitor'}>
-      {monitor.data && <button className="button primary" disabled={busy !== null} onClick={() => run('checks')}><Activity size={17} />{busy === 'checks' ? 'Checking…' : 'Run check'}</button>}
+      {monitor.data && !archived && <>
+        <button type="button" className="button secondary" disabled={busy !== null || monitor.loading} onClick={() => setDialog('edit')}><Pencil size={16} />Edit</button>
+        <button type="button" className="button secondary" disabled={busy !== null || monitor.loading} onClick={() => setDialog(checking ? 'paused' : 'active')}>
+          {checking ? <><Pause size={16} />Pause</> : <><Play size={16} />Resume</>}
+        </button>
+        <button type="button" className="button secondary" disabled={busy !== null || monitor.loading} onClick={() => setDialog('archived')}><Archive size={16} />Archive</button>
+        {checking && <button type="button" className="button primary" disabled={busy !== null || monitor.loading} onClick={() => run('checks')}><Activity size={17} />{busy === 'checks' ? 'Checking…' : 'Run check'}</button>}
+      </>}
     </PageHeading>
     <Notice error>{monitor.error}</Notice>
     <Notice error={notice?.error}>{notice?.message}</Notice>
@@ -201,8 +220,10 @@ export function MonitorDetail({ id, api, revision, refresh }) {
         <span className="endpoint-url" title={monitor.data.url}>{monitor.data.url}</span>
         <dl><dt>Expected status</dt><dd>HTTP {monitor.data.expected_status}</dd></dl>
         <dl><dt>Interval</dt><dd>{monitor.data.interval_seconds}s</dd></dl>
-        <dl><dt>Next check</dt><dd>{formatTime(monitor.data.next_check_at)}</dd></dl>
+        <dl><dt>Next check</dt><dd>{checking ? formatTime(monitor.data.next_check_at) : 'Unscheduled'}</dd></dl>
       </section>
+      {archived && <Notice>This monitor is archived. Its history is read-only.</Notice>}
+      {state === 'paused' && <Notice>Scheduled and manual checks resume when you reactivate this monitor.</Notice>}
       <ResponsePanel api={api} revision={revision} monitorId={id} />
       <div className="detail-grid">
         <section className="card">
@@ -210,12 +231,14 @@ export function MonitorDetail({ id, api, revision, refresh }) {
           {checks.loading && !checks.data ? <Pending /> : checks.data?.length ? <CheckRows records={checks.data} /> : <Empty title="No checks recorded yet" />}
         </section>
         <section className="card">
-          <CardHeading title="Sentry errors"><button className="button secondary small" disabled={busy !== null} onClick={() => run('sentry/sync')}>{busy === 'sentry/sync' ? 'Syncing…' : 'Sync Sentry'}</button></CardHeading>
+          <CardHeading title="Sentry errors">{!archived && <button type="button" className="button secondary small" disabled={busy !== null || monitor.loading} onClick={() => run('sentry/sync')}>{busy === 'sentry/sync' ? 'Syncing…' : 'Sync Sentry'}</button>}</CardHeading>
           <Notice error>{errors.error}</Notice>
           {errors.loading && !errors.data ? <Pending /> : errors.data?.length ? <SentryRows records={errors.data} /> : <Empty icon={CircleAlert} title="No Sentry errors imported" />}
         </section>
       </div>
     </>}
+    {dialog === 'edit' && <MonitorFormDialog api={api} monitor={monitor.data} onClose={() => setDialog(null)} onSaved={() => saved('Monitor settings saved.')} />}
+    {dialog && dialog !== 'edit' && <MonitorStateDialog api={api} monitorId={id} state={dialog} onClose={() => setDialog(null)} onSaved={() => saved(`Monitor ${dialog === 'active' ? 'resumed' : dialog}.`)} />}
   </>
 }
 
@@ -270,6 +293,7 @@ export function IncidentDetail({ id, api, revision, monitors }) {
     <Notice error>{incident.error}</Notice>
     {incident.loading && !incident.data && <Pending>Loading incident…</Pending>}
     {record && <>
+      {record.status === 'open' && monitor?.state === 'archived' && <Notice>The monitor was archived while this incident was open. Its last recorded status is preserved.</Notice>}
       <section className="card incident-profile">
         <dl><dt>Monitor</dt><dd><a className="row-link" href={`#/monitors/${record.monitor_id}`}>{monitor?.name || `Monitor ${record.monitor_id}`}</a></dd></dl>
         <dl><dt>First failure</dt><dd>{formatDate(record.started_at)}</dd></dl>

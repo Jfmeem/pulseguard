@@ -1,10 +1,12 @@
-from hmac import digest
+from hmac import compare_digest, digest
 from os import getenv
+from typing import Annotated
 from uuid import uuid4
 
 import httpx
 import sentry_sdk
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 from sentry_sdk.integrations.fastapi import FastApiIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
@@ -38,6 +40,21 @@ if sentry_dsn:
 app = FastAPI(title="PulseGuard Demo API")
 app.state.healthy = True
 
+demo_control_header = APIKeyHeader(
+    name="X-PulseGuard-Demo-Key", scheme_name="DemoControlKey", auto_error=False,
+)
+
+
+async def require_demo_control(key: Annotated[str | None, Depends(demo_control_header)]) -> None:
+    configured_key = getenv("PULSEGUARD_DEMO_CONTROL_KEY", "").strip().encode()
+    if len(configured_key) < 32:
+        raise HTTPException(status_code=503, detail="Demo controls require a configured control key")
+    if key is None or not compare_digest(key.encode(), configured_key):
+        raise HTTPException(
+            status_code=401, detail="Invalid demo control key", headers={"WWW-Authenticate": "APIKey"},
+        )
+
+
 
 class DemoHealth(BaseModel):
     healthy: bool
@@ -60,7 +77,7 @@ async def health(response: Response) -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.put("/health/status")
+@app.put("/health/status", dependencies=[Depends(require_demo_control)])
 async def set_health(state: DemoHealth) -> DemoHealth:
     app.state.healthy = state.healthy
     return state
@@ -75,6 +92,7 @@ def unavailable() -> dict[str, str]:
     "/demo/sentry-error",
     status_code=500,
     summary="Trigger a demo exception for Sentry",
+    dependencies=[Depends(require_demo_control)],
     responses={503: {"description": "The demo app needs a Sentry DSN"}},
 )
 async def trigger_sentry_error() -> None:
@@ -83,7 +101,10 @@ async def trigger_sentry_error() -> None:
     raise RuntimeError("PulseGuard demo exception")
 
 
-@app.post("/demo/security/failure", summary="Send a simulated failed-login event")
+@app.post(
+    "/demo/security/failure", summary="Send a simulated failed-login event",
+    dependencies=[Depends(require_demo_control)],
+)
 async def send_demo_login_failure(failure: DemoLoginFailure) -> DemoIngestResult:
     key = getenv("PULSEGUARD_SECURITY_INGEST_KEY", "").strip()
     monitor_id = getenv("PULSEGUARD_SECURITY_MONITOR_ID", "").strip()

@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react'
-import { Activity, CircleAlert, LayoutDashboard, LogOut, RefreshCw, Server, Shield, X } from 'lucide-react'
+import { useCallback, useEffect, useReducer, useState, useSyncExternalStore } from 'react'
+import { Activity, CircleAlert, LayoutDashboard, LogOut, RefreshCw, Server, Shield } from 'lucide-react'
 import { request, useApiData } from './api.js'
 import { Brand, Empty, Notice, Pending } from './components.jsx'
+import { MonitorFormDialog } from './monitor-controls.jsx'
 import { IncidentDetail, Incidents, MonitorDetail, Monitors, Overview, Security } from './pages.jsx'
 
 const TOKEN_KEY = 'pulseguard-session'
-const DEMO_ENDPOINT = import.meta.env.VITE_PULSEGUARD_DEMO_ENDPOINT || 'http://127.0.0.1:8001/health'
 const menu = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard, href: '#/' },
   { id: 'monitors', label: 'Monitors', icon: Server, href: '#/monitors' },
@@ -170,57 +170,10 @@ function Dashboard({ api, user, onLogout }) {
       </div>
       <main id="dashboard-content" className="workspace-content" tabIndex={-1}>{page}</main>
     </div>
-    {adding && <AddMonitorDialog api={api} onClose={() => setAdding(false)} onCreated={(monitor) => {
+    {adding && <MonitorFormDialog api={api} onClose={() => setAdding(false)} onSaved={(monitor) => {
       setAdding(false)
       refresh()
       window.location.hash = `#/monitors/${monitor.id}`
     }} />}
   </div>
-}
-
-function AddMonitorDialog({ api, onClose, onCreated }) {
-  const dialog = useRef(null)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState(null)
-
-  useEffect(() => { dialog.current.showModal() }, [])
-
-  async function submit(event) {
-    event.preventDefault()
-    const fields = new FormData(event.currentTarget)
-    setBusy(true)
-    setError(null)
-    try {
-      const created = await api('/monitors', { method: 'POST', json: {
-        name: fields.get('name').trim(),
-        url: fields.get('url').trim(),
-        expected_status: Number(fields.get('status')),
-        interval_seconds: Number(fields.get('interval')),
-      } })
-      onCreated(created)
-    } catch (failure) {
-      setError(failure.message)
-      setBusy(false)
-    }
-  }
-
-  return <dialog className="dialog" ref={dialog} aria-labelledby="monitor-dialog-title" onCancel={(event) => {
-    event.preventDefault()
-    if (!busy) onClose()
-  }}>
-    <div className="dialog-heading"><h2 id="monitor-dialog-title">Add monitor</h2><button type="button" className="icon-button" aria-label="Close" disabled={busy} onClick={onClose}><X size={20} /></button></div>
-    <Notice error>{error}</Notice>
-    <form className="form" onSubmit={submit}>
-      <label>Monitor name<input name="name" placeholder="Demo API" autoFocus required maxLength={100} /></label>
-      <label>Endpoint URL<input name="url" type="url" placeholder={DEMO_ENDPOINT} required maxLength={2048} /><small>Use an endpoint from your backend’s monitoring allowlist.</small></label>
-      <div className="form-columns">
-        <label>Expected HTTP status<input name="status" type="number" min="200" max="599" defaultValue="200" required /></label>
-        <label>Check interval (seconds)<input name="interval" type="number" min="5" max="86400" defaultValue="30" required /></label>
-      </div>
-      <div className="dialog-actions">
-        <button type="button" className="button secondary" disabled={busy} onClick={onClose}>Cancel</button>
-        <button className="button primary" disabled={busy}>{busy ? 'Adding…' : 'Add monitor'}</button>
-      </div>
-    </form>
-  </dialog>
 }

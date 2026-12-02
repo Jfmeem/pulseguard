@@ -16,6 +16,10 @@ SCHEDULE_BATCH_SIZE = 10
 CHECK_TIMEOUT_SECONDS = 3.0
 
 
+class MonitorInactive(Exception):
+    pass
+
+
 async def check_endpoint(url: str, expected_status: int = 200) -> CheckResult:
     if url not in ALLOWED_TARGETS:
         return CheckResult(url=url, error="target_not_allowed")
@@ -48,13 +52,21 @@ class MonitoringService:
         self.monitor_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self.write_lock = asyncio.Lock()
 
+    def lock_for(self, monitor_id: int) -> asyncio.Lock:
+        return self.monitor_locks.setdefault(monitor_id, asyncio.Lock())
+
     async def run(self, monitor_id: int, *, due_only: bool = False) -> MonitorCheck | None:
-        # Manual and scheduled checks for the same monitor share this lock.
-        lock = self.monitor_locks.setdefault(monitor_id, asyncio.Lock())
-        async with lock:
+        # Checks and configuration changes for the same monitor share this lock.
+        async with self.lock_for(monitor_id):
             async with self.sessions() as session:
                 monitor = await session.get(Monitor, monitor_id)
-                if monitor is None or (due_only and monitor.next_check_at > time()):
+                if monitor is None:
+                    return None
+                if monitor.state != "active":
+                    if due_only:
+                        return None
+                    raise MonitorInactive(f"Cannot run a check while this monitor is {monitor.state}")
+                if due_only and monitor.next_check_at > time():
                     return None
 
             result = await check_endpoint(monitor.url, monitor.expected_status)
@@ -106,7 +118,7 @@ class MonitoringService:
             monitor_ids = list(
                 await session.scalars(
                     select(Monitor.id)
-                    .where(Monitor.next_check_at <= time())
+                    .where(Monitor.state == "active", Monitor.next_check_at <= time())
                     .order_by(Monitor.next_check_at, Monitor.id)
                     .limit(SCHEDULE_BATCH_SIZE)
                 )

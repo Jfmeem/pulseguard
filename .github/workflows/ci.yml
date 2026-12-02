@@ -31,6 +31,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
+      PULSEGUARD_DEMO_CONTROL_KEY: compose-smoke-demo-control-key-test-only
       PULSEGUARD_SECURITY_USERNAME: compose-ci
       PULSEGUARD_SECURITY_MONITOR_ID: '1'
       PULSEGUARD_SECURITY_INGEST_KEY: compose-smoke-ingest-key-test-only

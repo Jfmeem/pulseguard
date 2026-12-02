@@ -2,7 +2,7 @@ import argparse
 import asyncio
 from getpass import getpass
 
-from sqlalchemy import insert, literal, select
+from sqlalchemy import insert, literal, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,11 +43,16 @@ async def create_account(session: AsyncSession, username: str, password: str) ->
 
 
 async def reset_password(session: AsyncSession, username: str, password: str) -> User:
-    user = await session.scalar(select(User).where(User.username == normalize_username(username)))
+    password_hash = await hash_password(password)
+    statement = (
+        update(User).where(User.username == normalize_username(username))
+        .values(password_hash=password_hash, token_version=User.token_version + 1)
+        .returning(User)
+    )
+    user = await session.scalar(statement)
     if user is None:
         raise ValueError("Account not found")
 
-    user.password_hash = await hash_password(password)
     await session.commit()
     return user
 

@@ -20,6 +20,8 @@ Add a monitor for `http://demo:8001/health` with expected status `200`. This is 
 
 Run `docker compose down` to stop the services and keep their data. Optional integrations use the same environment variables documented below. Set them in the shell that runs Compose or in the ignored project `.env` file. To change the host ports, set `PULSEGUARD_DASHBOARD_PORT`, `PULSEGUARD_API_PORT`, or `PULSEGUARD_DEMO_PORT` before starting.
 
+The demo health endpoint is available immediately. To change the demo's health status or send a test event, first [enable the demo controls](#enable-the-demo-controls).
+
 GitHub Actions runs backend tests and a separate Compose smoke test on pushes to `main` and pull requests. The smoke test checks sign-in through the dashboard proxy, a demo outage, a security alert, and recovery.
 
 ## Open the dashboard
@@ -72,7 +74,30 @@ Start PulseGuard with a single Uvicorn worker. On startup, Alembic prepares the 
 
 Open [PulseGuard’s Swagger UI](http://127.0.0.1:8000/docs), click **Authorize**, and enter the username and password. Authorize under `OAuth2PasswordBearer` and leave the client ID and secret blank. Use `GET /auth/me` to verify your account and `GET /dashboard/summary` to see your monitor and incident counts.
 
-Access tokens expire after 30 minutes. By default, a restart also requires signing in again. To keep tokens valid across restarts, set `PULSEGUARD_JWT_SECRET` to the same randomly generated secret of at least 32 bytes before starting each time.
+Access tokens expire after 30 minutes. Resetting a password also invalidates that account's existing tokens. The upgrade that adds token versioning requires existing users to sign in again. A restart also requires signing in again unless you set `PULSEGUARD_JWT_SECRET` to the same randomly generated secret of at least 32 bytes each time.
+
+Sign-in accepts 10 attempts per minute per client address as seen by the backend. The limit applies to successful and failed attempts. A `429` response includes `Retry-After` in seconds. The limiter is in memory and resets when the backend restarts. Clients behind the same proxy address may share a limit.
+
+## Manage monitors
+
+Open a monitor from **Monitors** to edit its name, allowlisted URL, expected status, or interval. Changing the URL or expected status starts a fresh check cycle. PulseGuard blocks those two changes while the monitor has an open incident so its recovery still refers to the original check. Previous checks stay visible after an edit.
+
+**Pause** blocks scheduled and manual checks. **Resume** makes the monitor due on the next scheduler scan. **Archive** permanently stops checks and makes the monitor read-only. Find it with the **Archived** filter to review its history. An incident that was open at archive keeps its last recorded status in history and is excluded from the Overview's open count.
+
+Use `PUT /monitors/{id}` with all four settings to edit. Use `PATCH /monitors/{id}/state` with `{"state":"paused"}`, `{"state":"active"}`, or `{"state":"archived"}` to change the state. Both routes require the monitor owner's access token. The recorded manual-check route returns `409` while a monitor is paused or archived.
+
+## Enable the demo controls
+
+Generate a random demo control key of at least 32 characters in your password manager. In PowerShell from the project folder, enter it when prompted, then start or update the Compose stack from that same window.
+
+```powershell
+$env:PULSEGUARD_DEMO_CONTROL_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Demo control key' -AsSecureString)).Password
+docker compose up --build --wait
+```
+
+For the native setup, set the variable in the shell that starts the demo API. Open [demo Swagger](http://127.0.0.1:8001/docs), choose **Authorize**, and enter the key under **DemoControlKey**. For an HTTP client, send it in the `X-PulseGuard-Demo-Key` header. The same key authorizes `PUT /health/status`, `POST /demo/sentry-error`, and `POST /demo/security/failure`. Keep this key separate from the security collector's ingest key. A demo with no configured control key leaves those three routes disabled and still serves `/health`.
+
+Keep environment files and keys local. Git ignores `.env`, `.env.*`, `.envrc`, and private key files. For anything beyond a local demo, use a private PostgreSQL password and provide secrets through the hosting environment.
 
 ## Walk through an incident
 
@@ -88,7 +113,7 @@ Access tokens expire after 30 minutes. By default, a restart also requires signi
    ```
 
 2. Wait for the first check and open `GET /monitors/{monitor_id}/checks` with that ID. You should see `status_code: 200`, `is_healthy: true`, and the latency to the response headers.
-3. Open the [demo API's Swagger UI](http://127.0.0.1:8001/docs) and send `{"healthy": false}` to `PUT /health/status`.
+3. [Authorize the demo controls](#enable-the-demo-controls) in demo Swagger and send `{"healthy": false}` to `PUT /health/status`.
 4. After two checks return `503`, `GET /incidents?status=open` shows one open incident. `GET /incidents/{incident_id}` shows the failed checks in order. The next check runs about five seconds after the last one finishes. You can also trigger a recorded check immediately using `POST /monitors/{monitor_id}/checks`.
 5. Send `{"healthy": true}` to the demo API. On the next healthy check, the same incident becomes `resolved`. Its timeline includes the recovery check. `GET /monitors/{monitor_id}/uptime` reports the percentage of successful checks over the selected time window.
 
@@ -105,7 +130,7 @@ The original `POST /checks` still runs a one-off check. Its response body report
    .\.venv\Scripts\python.exe -m uvicorn --app-dir demo-app main:app --port 8001
    ```
 
-3. Open the [demo API’s Swagger UI](http://127.0.0.1:8001/docs) and execute `POST /demo/sentry-error`. The route deliberately returns HTTP `500`.
+3. [Authorize the demo controls](#enable-the-demo-controls) in demo Swagger and execute `POST /demo/sentry-error`. The route deliberately returns HTTP `500`.
 4. In the Sentry project's **Issues** view, look for `PulseGuard demo exception`. Open the event to see the exception stack trace, the `development` environment, and the `service:pulseguard-demo` tag.
 
 The demo sends error events with stack traces. Its Sentry configuration excludes request bodies, headers, cookies, query strings, and stack frame locals. With the DSN unset, the demo health endpoints still run locally.
@@ -156,7 +181,7 @@ Each sync reads up to five pages of errors from the previous 24 hours. The integ
    .venv\Scripts\python.exe -m uvicorn --app-dir demo-app main:app --port 8001
    ```
 
-4. In [demo Swagger](http://127.0.0.1:8001/docs), execute `POST /demo/security/failure` five times within five minutes with `{"source": "demo-client"}`. The fifth response includes an `alert_id`.
+4. [Authorize the demo controls](#enable-the-demo-controls) in demo Swagger, then execute `POST /demo/security/failure` five times within five minutes with `{"source": "demo-client"}`. The fifth response includes an `alert_id`.
 5. Sign in again in [PulseGuard Swagger](http://127.0.0.1:8000/docs) and run `GET /monitors/{monitor_id}/security/alerts`. To see the alert in an incident timeline, open a demo incident first and repeat the test with a new source label, such as `incident-demo`. `GET /incidents/{incident_id}/timeline` includes a `security_alert` entry when the alert was triggered during the incident.
 
 External senders use `POST /monitors/{monitor_id}/security/events` with the `X-PulseGuard-Ingest-Key` header. Each event carries a UUID, the `login_failed` type, and a keyed SHA-256 source fingerprint. The collector uses receipt time and stores each UUID once per monitor. It raises one alert when five failures from that source arrive within five minutes, with a five-minute cooldown per monitor and source. The synthetic demo accepts a source label and applies an HMAC before sending it. [OWASP logging guidance](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)

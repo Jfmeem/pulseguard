@@ -48,14 +48,17 @@ async def authorize_monitor(session: AsyncSession, binding: IngestBinding, monit
     if binding.monitor_id != monitor_id:
         raise HTTPException(status_code=404, detail="Monitor not found")
     query = (
-        select(Monitor.id)
+        select(Monitor.state)
         .join(MonitorOwnership, MonitorOwnership.monitor_id == Monitor.id)
         .join(User, User.id == MonitorOwnership.user_id)
         .where(Monitor.id == monitor_id, User.username == binding.username)
         .with_for_update(of=Monitor)
     )
-    if await session.scalar(query) is None:
+    state = await session.scalar(query)
+    if state is None:
         raise HTTPException(status_code=404, detail="Monitor not found")
+    if state == "archived":
+        raise HTTPException(status_code=409, detail="This monitor is archived and its history is read-only")
 
 
 async def record_failed_login(

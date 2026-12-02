@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
+from .models import MonitorState
+
 DEFAULT_TARGETS = "http://127.0.0.1:8001/health,http://127.0.0.1:8001/unavailable"
 ALLOWED_TARGETS = frozenset(
     url.strip()
@@ -57,10 +59,17 @@ class MonitorCreate(MonitorSettings):
     url: AllowedURL
 
 
+class MonitorStateUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    state: MonitorState
+
+
 class MonitorRead(MonitorSettings):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    state: MonitorState
     next_check_at: datetime
     last_checked_at: datetime | None
     last_is_healthy: bool | None

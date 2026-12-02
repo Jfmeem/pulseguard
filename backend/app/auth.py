@@ -1,8 +1,10 @@
 import asyncio
 import re
 from datetime import UTC, datetime, timedelta
+from math import ceil
 from os import getenv
 from secrets import token_urlsafe
+from time import monotonic
 from typing import Annotated, Literal
 
 import jwt
@@ -21,11 +23,43 @@ TOKEN_AUDIENCE = "pulseguard-api"
 PASSWORD_MIN_LENGTH = 12
 PASSWORD_MAX_LENGTH = 128
 USERNAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9_.-]{2,31}")
+LOGIN_ATTEMPTS = 10
+LOGIN_WINDOW_SECONDS = 60
+LOGIN_MAX_CLIENTS = 4096
 
 passwords = PasswordHash.recommended()
 dummy_password_hash = passwords.hash(token_urlsafe(32))
 bearer_token = OAuth2PasswordBearer(tokenUrl="auth/token")
 router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+
+class LoginRateLimiter:
+    def __init__(self) -> None:
+        self.clients: dict[str, tuple[float, int]] = {}
+
+    def record_attempt(self, client: str) -> None:
+        now = monotonic()
+        # Windows start in insertion order, so only the oldest entries can have expired.
+        while self.clients:
+            oldest = next(iter(self.clients))
+            expires_at, _ = self.clients[oldest]
+            if expires_at > now:
+                break
+            del self.clients[oldest]
+
+        if client in self.clients:
+            expires_at, count = self.clients[client]
+        elif len(self.clients) >= LOGIN_MAX_CLIENTS:
+            expires_at, _ = next(iter(self.clients.values()))
+            count = LOGIN_ATTEMPTS
+        else:
+            expires_at, count = now + LOGIN_WINDOW_SECONDS, 0
+        if count >= LOGIN_ATTEMPTS:
+            raise HTTPException(
+                status_code=429, detail="Too many sign-in attempts. Try again in a minute.",
+                headers={"Retry-After": str(ceil(expires_at - now)), "Cache-Control": "no-store"},
+            )
+        self.clients[client] = (expires_at, count + 1)
 
 
 class AccessToken(BaseModel):
@@ -53,11 +87,12 @@ def signing_key() -> str:
     return secret
 
 
-def issue_token(user_id: int, secret: str) -> str:
+def issue_token(user: User, secret: str) -> str:
     now = datetime.now(UTC)
     return jwt.encode(
         {
-            "sub": str(user_id),
+            "sub": str(user.id),
+            "ver": user.token_version,
             "iss": TOKEN_ISSUER,
             "aud": TOKEN_AUDIENCE,
             "iat": now,
@@ -83,7 +118,7 @@ async def current_user(
             algorithms=["HS256"],
             issuer=TOKEN_ISSUER,
             audience=TOKEN_AUDIENCE,
-            options={"require": ["sub", "iat", "exp", "iss", "aud"]},
+            options={"require": ["sub", "ver", "iat", "exp", "iss", "aud"]},
         )
         user_id = int(claims["sub"])
     except (jwt.InvalidTokenError, ValueError):
@@ -92,7 +127,7 @@ async def current_user(
         raise unauthorized
 
     user = await session.get(User, user_id)
-    if user is None:
+    if user is None or user.token_version != claims["ver"]:
         raise unauthorized
     return user
 
@@ -107,6 +142,7 @@ async def login(
     form: Annotated[OAuth2PasswordRequestForm, Depends()],
     session: Session,
 ) -> AccessToken:
+    request.app.state.login_rate_limiter.record_attempt(request.client.host if request.client else "unknown")
     invalid_login = HTTPException(
         status_code=401,
         detail="Invalid username or password",
@@ -124,7 +160,7 @@ async def login(
         raise invalid_login
 
     response.headers["Cache-Control"] = "no-store"
-    return AccessToken(access_token=issue_token(user.id, request.app.state.jwt_secret))
+    return AccessToken(access_token=issue_token(user, request.app.state.jwt_secret))
 
 
 @router.get("/me", response_model=UserRead)

@@ -10,6 +10,9 @@ import httpx
 import sentry_sdk
 from sentry_sdk.transport import Transport
 
+DEMO_CONTROL_KEY = "test-only-demo-control-key-" + "x" * 16
+DEMO_CONTROL_HEADERS = {"X-PulseGuard-Demo-Key": DEMO_CONTROL_KEY}
+
 
 def load_demo_app():
     source = Path(__file__).resolve().parents[2] / "demo-app" / "main.py"
@@ -31,6 +34,33 @@ class CaptureTransport(Transport):
 
 
 class DemoSentryTest(IsolatedAsyncioTestCase):
+    async def test_demo_controls_require_a_separate_key(self):
+        routes = (
+            ("PUT", "/health/status", {"healthy": False}),
+            ("POST", "/demo/sentry-error", {}),
+            ("POST", "/demo/security/failure", {"source": "test-source"}),
+        )
+        with patch.dict("os.environ", {
+            "PULSEGUARD_SENTRY_DSN": "", "PULSEGUARD_DEMO_CONTROL_KEY": "",
+        }):
+            app = load_demo_app()
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://demo.local",
+            ) as client:
+                for method, path, body in routes:
+                    closed = await client.request(method, path, json=body)
+                    self.assertEqual(closed.status_code, 503)
+                with patch.dict("os.environ", {"PULSEGUARD_DEMO_CONTROL_KEY": DEMO_CONTROL_KEY}):
+                    for method, path, body in routes:
+                        missing = await client.request(method, path, json=body)
+                        wrong = await client.request(method, path, json=body, headers={"X-PulseGuard-Demo-Key": "wrong"})
+                        self.assertEqual(missing.status_code, 401)
+                        self.assertEqual(wrong.status_code, 401)
+                    self.assertEqual((await client.get("/health")).status_code, 200)
+                    allowed = await client.put("/health/status", json={"healthy": False}, headers=DEMO_CONTROL_HEADERS)
+                    self.assertEqual(allowed.status_code, 200)
+                    self.assertEqual((await client.get("/health")).status_code, 503)
+
     async def test_demo_remains_available_without_sentry(self):
         with patch.dict("os.environ", {"PULSEGUARD_SENTRY_DSN": ""}):
             with patch.object(sentry_sdk, "init") as initialize:
@@ -42,7 +72,8 @@ class DemoSentryTest(IsolatedAsyncioTestCase):
         ) as client:
             self.assertEqual((await client.get("/health")).status_code, 200)
             self.assertEqual((await client.get("/unavailable")).status_code, 503)
-            response = await client.post("/demo/sentry-error")
+            with patch.dict("os.environ", {"PULSEGUARD_DEMO_CONTROL_KEY": DEMO_CONTROL_KEY}):
+                response = await client.post("/demo/sentry-error", headers=DEMO_CONTROL_HEADERS)
             self.assertEqual(response.status_code, 503)
             self.assertIn("PULSEGUARD_SENTRY_DSN", response.json()["detail"])
 
@@ -64,11 +95,12 @@ class DemoSentryTest(IsolatedAsyncioTestCase):
                 transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
                 base_url="http://demo.local",
             ) as client:
-                response = await client.post(
-                    "/demo/sentry-error?query=private-query",
-                    headers={"Authorization": "Bearer private-token", "Cookie": "id=private-cookie"},
-                    json={"test": "private-body"},
-                )
+                with patch.dict("os.environ", {"PULSEGUARD_DEMO_CONTROL_KEY": DEMO_CONTROL_KEY}):
+                    response = await client.post(
+                        "/demo/sentry-error?query=private-query",
+                        headers={**DEMO_CONTROL_HEADERS, "Authorization": "Bearer private-token", "Cookie": "id=private-cookie"},
+                        json={"test": "private-body"},
+                    )
                 self.assertEqual(response.status_code, 500)
                 self.assertEqual((await client.get("/health")).status_code, 200)
 
@@ -84,6 +116,7 @@ class DemoSentryTest(IsolatedAsyncioTestCase):
             payload = json.dumps(event)
             for private_value in ("private-query", "private-token", "private-cookie", "private-body"):
                 self.assertNotIn(private_value, payload)
+            self.assertNotIn(DEMO_CONTROL_KEY, payload)
         finally:
             active_client = sentry_sdk.get_client()
             sentry_sdk.get_global_scope().set_client(previous_client)
@@ -107,6 +140,7 @@ class DemoSecurityTest(IsolatedAsyncioTestCase):
 
         with patch.dict("os.environ", {
             "PULSEGUARD_SENTRY_DSN": "",
+            "PULSEGUARD_DEMO_CONTROL_KEY": DEMO_CONTROL_KEY,
             "PULSEGUARD_SECURITY_MONITOR_ID": "8",
             "PULSEGUARD_SECURITY_INGEST_KEY": key,
         }):
@@ -116,6 +150,8 @@ class DemoSecurityTest(IsolatedAsyncioTestCase):
                 transport=httpx.ASGITransport(app=app), base_url="http://demo.local"
             ) as client:
                 with patch("httpx.AsyncClient", return_value=upstream):
-                    response = await client.post("/demo/security/failure", json={"source": "demo-user"})
+                    response = await client.post(
+                        "/demo/security/failure", json={"source": "demo-user"}, headers=DEMO_CONTROL_HEADERS,
+                    )
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json(), {"recorded": True, "alert_id": None})

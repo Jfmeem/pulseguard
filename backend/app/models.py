@@ -1,7 +1,10 @@
 from typing import Literal
 
-from sqlalchemy import Double, ForeignKey, Index, String, UniqueConstraint
+from sqlalchemy import CheckConstraint, Double, ForeignKey, Index, String, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+MonitorState = Literal["active", "paused", "archived"]
 
 
 class Base(DeclarativeBase):
@@ -14,6 +17,7 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     username: Mapped[str] = mapped_column(String(32), unique=True)
     password_hash: Mapped[str] = mapped_column(String(255))
+    token_version: Mapped[int] = mapped_column(default=0, server_default="0")
 
 
 class Monitor(Base):
@@ -24,11 +28,17 @@ class Monitor(Base):
     url: Mapped[str] = mapped_column(String(2048))
     expected_status: Mapped[int]
     interval_seconds: Mapped[int]
+    state: Mapped[MonitorState] = mapped_column(String(8), default="active", server_default="active")
     next_check_at: Mapped[float] = mapped_column(index=True)
     last_checked_at: Mapped[float | None]
     last_is_healthy: Mapped[bool | None]
     failure_streak: Mapped[int] = mapped_column(default=0)
     first_failed_at: Mapped[float | None]
+
+    __table_args__ = (
+        CheckConstraint("state IN ('active', 'paused', 'archived')", name="ck_monitors_state"),
+        Index("ix_monitors_state_next_check_at", "state", "next_check_at"),
+    )
 
 
 class MonitorOwnership(Base):

@@ -7,9 +7,11 @@ const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1
 export const formatTime = (iso) => (iso ? timeFormat.format(new Date(iso)) : '—')
 export const formatDate = (iso) => (iso ? dateFormat.format(new Date(iso)) : '—')
 export const formatNumber = (number) => numberFormat.format(number)
-export const monitorStatus = (monitor) => (
-  monitor.last_is_healthy === null ? 'Pending' : monitor.last_is_healthy ? 'Healthy' : 'Failing'
-)
+export function monitorStatus(monitor) {
+  if (monitor.state === 'archived') return 'Archived'
+  if (monitor.state === 'paused') return 'Paused'
+  return monitor.last_is_healthy === null ? 'Pending' : monitor.last_is_healthy ? 'Healthy' : 'Failing'
+}
 
 export function Brand() {
   return <span className="brand"><span className="brand-mark"><Activity size={22} /></span>PulseGuard</span>

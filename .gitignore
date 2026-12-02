@@ -2,6 +2,10 @@
 __pycache__/
 *.pyc
 .env
+.env.*
+.envrc
+*.pem
+*.key
 pulseguard.db*
 frontend/node_modules/
 frontend/dist/

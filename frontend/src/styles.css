@@ -72,6 +72,8 @@ h1, h2, h3, p, dl, dd { margin: 0; }
 .button.small { min-height: 34px; padding: 0 10px; }
 .button.primary { color: #fff; background: var(--teal); box-shadow: 0 1px 1px #16342e22; }
 .button.primary:hover:not(:disabled) { background: var(--teal-dark); }
+.button.danger { color: #fff; background: #982b41; }
+.button.danger:hover:not(:disabled) { background: #7d2033; }
 .button.secondary { color: #344857; background: #fff; border-color: #d7e0e7; }
 .button.secondary:hover:not(:disabled) { background: #f1f7f6; border-color: #abc9c3; }
 .icon-button { display: grid; place-items: center; width: 38px; height: 38px; color: var(--muted); border-radius: 8px; }
@@ -129,6 +131,8 @@ tr:hover td { background: #fbfdfd; }
 .status-healthy, .status-resolved { background: #e4f5ec; color: #12664f; }
 .status-failing, .status-open { background: #fbe9ed; color: #992b41; }
 .status-pending { background: #eaf0f4; color: #506475; }
+.status-paused { background: #fcf0d8; color: #744d17; }
+.status-archived { background: #eaf0f4; color: #506475; }
 
 .record-list, .timeline { margin: 0; padding: 0; list-style: none; }
 .record-list > li, .timeline > li { display: flex; align-items: center; gap: 11px; padding: 13px 20px; border-top: 1px solid #e7edf1; }
@@ -190,6 +194,7 @@ tr:hover td { background: #fbfdfd; }
 .dialog-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 16px; }
 .dialog-heading h2 { font-size: 1.25rem; font-weight: 720; letter-spacing: -.04em; }
 .dialog .notice { margin: 0 0 12px; }
+.dialog-description { color: var(--muted); margin-bottom: 12px; }
 .dialog-actions { justify-content: flex-end; padding-top: 8px; }
 
 @media (max-width: 1050px) {
