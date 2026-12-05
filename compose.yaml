@@ -20,7 +20,7 @@ services:
 
   demo:
     <<: *pulseguard-python
-    command: ["python", "-m", "uvicorn", "--app-dir", "demo-app", "main:app", "--host", "0.0.0.0", "--port", "8001"]
+    command: ["python", "-m", "uvicorn", "--app-dir", "demo-app", "main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log"]
     ports:
       - "127.0.0.1:${PULSEGUARD_DEMO_PORT:-8001}:8001"
     environment:

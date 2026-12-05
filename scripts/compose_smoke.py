@@ -60,6 +60,11 @@ def main():
     prefix = f"/monitors/{monitor_id}"
     assert api("POST", f"{prefix}/checks")["status_code"] == 200
 
+    request("GET", f"{DEMO}/demo/lookup?item=demo-item", expected_error=401)
+    assert demo("GET", "/demo/lookup?item=demo-item")["accepted"]
+    assert demo("POST", "/demo/lookup", payload={"item": "demo-item"})["accepted"]
+    assert api("GET", f"{prefix}/security/events") == []
+
     request("PUT", f"{DEMO}/health/status", payload={"healthy": False}, expected_error=401)
     demo("PUT", "/health/status", payload={"healthy": False})
     try:
@@ -74,6 +79,18 @@ def main():
             receipt = demo("POST", "/demo/security/failure", payload={"source": "compose-smoke"})
             assert receipt["recorded"]
         assert receipt["alert_id"] is not None
+
+        for method, path, payload in (
+            ("GET", "/demo/lookup?item=private%20item", None),
+            ("POST", "/demo/lookup", {"item": "private item"}),
+            ("GET", "/demo/lookup?item=private%20item", None),
+        ):
+            blocked = demo(method, path, payload=payload, expected_error=400)
+            assert blocked == {"accepted": False, "rule": "invalid_identifier", "recorded": True}
+        events = api("GET", f"{prefix}/security/events")
+        flagged = [row for row in events if row["event_type"] == "suspicious_request"]
+        assert sorted(row["request_method"] for row in flagged) == ["GET", "GET", "POST"]
+        assert "private item" not in json.dumps(events)
     finally:
         demo("PUT", "/health/status", payload={"healthy": True})
 
@@ -83,10 +100,11 @@ def main():
     assert incident["status"] == "resolved"
     timeline = api("GET", f"/incidents/{incident_id}/timeline")
     assert [item["source"] for item in timeline] == [
-        "health_check", "health_check", "security_alert", "health_check",
+        "health_check", "health_check", "security_alert", "security_alert", "security_alert", "health_check",
     ]
+    assert [row["alert"]["request_method"] for row in timeline[3:5]] == ["GET", "POST"]
     briefing = api("POST", f"/incidents/{incident_id}/analysis", payload={"use_ai": False})
-    assert briefing["facts"]["failed_checks"] == 2 and briefing["facts"]["security_alerts"] == 1
+    assert briefing["facts"]["failed_checks"] == 2 and briefing["facts"]["security_alerts"] == 3
 
     paused = api("PATCH", f"{prefix}/state", payload={"state": "paused"})
     assert paused["state"] == "paused"
@@ -114,7 +132,7 @@ def main():
     api("PATCH", f"{prefix}/state", payload={"state": "active"}, expected_error=409)
     assert api("GET", f"{prefix}/checks")[-len(before):] == before
     assert api("GET", f"/incidents/{incident_id}")["incident"]["status"] == "resolved"
-    print("Compose passed demo authorization, incident recovery, security alerts, and monitor edit, pause, resume, and archive.")
+    print("Compose passed GET and POST request detection, demo authorization, incident recovery, and monitor controls.")
 
 
 if __name__ == "__main__":

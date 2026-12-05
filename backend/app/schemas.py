@@ -3,7 +3,7 @@ from os import getenv
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from .models import MonitorState
 
@@ -126,12 +126,27 @@ class SentrySyncRead(BaseModel):
     has_more: bool
 
 
+RequestMethod = Literal["GET", "POST"]
+RequestRule = Literal["invalid_identifier", "invalid_shape", "input_too_long"]
+
+
 class SecurityEventCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     event_id: UUID
-    event_type: Literal["login_failed"] = "login_failed"
+    event_type: Literal["login_failed", "suspicious_request"] = "login_failed"
     source_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    request_method: RequestMethod | None = None
+    request_rule: RequestRule | None = None
+
+    @model_validator(mode="after")
+    def validate_request_metadata(self):
+        if self.event_type == "suspicious_request":
+            if self.request_method is None or self.request_rule is None:
+                raise ValueError("Suspicious requests require a method and a rule")
+        elif self.request_method is not None or self.request_rule is not None:
+            raise ValueError("Failed-login events do not take request metadata")
+        return self
 
 
 class SecurityEventRead(SecurityEventCreate):
@@ -151,7 +166,9 @@ class SecurityAlertRead(BaseModel):
 
     id: int
     monitor_id: int
-    alert_type: Literal["repeated_login_failures"]
+    alert_type: Literal["repeated_login_failures", "suspicious_request"]
+    request_method: RequestMethod | None
+    request_rule: RequestRule | None
     source_fingerprint: str
     triggered_at: datetime
     failure_count: int

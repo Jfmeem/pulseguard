@@ -45,7 +45,7 @@ Use Python 3.11 or newer. Open two Command Prompt windows in the project folder.
 ```cmd
 if not exist .venv\Scripts\python.exe python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-.venv\Scripts\python.exe -m uvicorn --app-dir demo-app main:app --port 8001
+.venv\Scripts\python.exe -m uvicorn --app-dir demo-app main:app --port 8001 --no-access-log
 ```
 
 In the second window, create a local PulseGuard account and enter a password of at least 12 characters when prompted. The account command records an Argon2 password hash in the database.
@@ -127,7 +127,7 @@ The original `POST /checks` still runs a one-off check. Its response body report
    ```powershell
    .\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
    $env:PULSEGUARD_SENTRY_DSN = 'PASTE_YOUR_SENTRY_DSN_HERE'
-   .\.venv\Scripts\python.exe -m uvicorn --app-dir demo-app main:app --port 8001
+   .\.venv\Scripts\python.exe -m uvicorn --app-dir demo-app main:app --port 8001 --no-access-log
    ```
 
 3. [Authorize the demo controls](#enable-the-demo-controls) in demo Swagger and execute `POST /demo/sentry-error`. The route deliberately returns HTTP `500`.
@@ -182,13 +182,23 @@ The timeline and briefing include matching events from the incident's first fail
    ```cmd
    set "PULSEGUARD_SECURITY_MONITOR_ID=1"
    set "PULSEGUARD_SECURITY_INGEST_KEY=PASTE_YOUR_GENERATED_KEY"
-   .venv\Scripts\python.exe -m uvicorn --app-dir demo-app main:app --port 8001
+   .venv\Scripts\python.exe -m uvicorn --app-dir demo-app main:app --port 8001 --no-access-log
    ```
 
 4. [Authorize the demo controls](#enable-the-demo-controls) in demo Swagger, then execute `POST /demo/security/failure` five times within five minutes with `{"source": "demo-client"}`. The fifth response includes an `alert_id`.
 5. Sign in again in [PulseGuard Swagger](http://127.0.0.1:8000/docs) and run `GET /monitors/{monitor_id}/security/alerts`. To see the alert in an incident timeline, open a demo incident first and repeat the test with a new source label, such as `incident-demo`. `GET /incidents/{incident_id}/timeline` includes a `security_alert` entry when the alert was triggered during the incident.
 
 External senders use `POST /monitors/{monitor_id}/security/events` with the `X-PulseGuard-Ingest-Key` header. Each event carries a UUID, the `login_failed` type, and a keyed SHA-256 source fingerprint. The collector uses receipt time and stores each UUID once per monitor. It raises one alert when five failures from that source arrive within five minutes, with a five-minute cooldown per monitor and source. The synthetic demo accepts a source label and applies an HMAC before sending it. [OWASP logging guidance](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html)
+
+## Test request alerts in the demo API
+
+Configure the security ingest key, monitor ID, and owner as described above. In Docker, set those variables and the demo control key in the PowerShell session that runs `docker compose up --build --wait`. Authorize **DemoControlKey** in demo Swagger. [Demo Swagger](http://127.0.0.1:8001/docs)
+
+1. Try `GET /demo/lookup` with `demo-item` in the `item` field. Try `POST /demo/lookup` with `{"item":"demo-item"}`. Both return `200` and create no security event.
+2. Try the same requests with `demo item` as the item ID. Both return `400`. A response with `recorded: true` means the backend accepted the security event.
+3. Open **Security**, select the configured monitor, and check for **GET rejected** and **POST rejected**. If those requests were sent during an open incident, their alerts also appear in its timeline.
+
+This demo route accepts one item ID of 1 to 64 ASCII letters, digits, underscores, or hyphens, with a 1 KiB cap on query or JSON input. It records rule violations as suspicious requests. PulseGuard stores the method, rule code, a keyed source fingerprint, and receipt time. The demo runs with access logging disabled so its query strings stay out of Uvicorn access logs. One alert per source, method, and rule is raised within a five-minute window. Later rejections still appear in the event list. Coverage is limited to the demo lookup route.
 
 ## Generate an incident briefing
 

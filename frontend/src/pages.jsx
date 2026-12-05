@@ -264,6 +264,22 @@ export function Incidents({ api, revision, monitors }) {
   </>
 }
 
+const requestRuleLabels = {
+  invalid_identifier: 'Item ID outside the allowlist',
+  invalid_shape: 'Unexpected request fields or format',
+  input_too_long: 'Input limit exceeded',
+}
+
+function requestAlertLabel(record) {
+  return `${record.request_method} rejected · ${requestRuleLabels[record.request_rule] || 'Input policy violation'}`
+}
+
+function securityAlertLabel(alert) {
+  return alert.alert_type === 'suspicious_request'
+    ? requestAlertLabel(alert)
+    : `${alert.failure_count} failed logins from one source`
+}
+
 function Timeline({ entries }) {
   return <ol className="timeline">{entries.map((entry) => {
     const check = entry.check
@@ -272,7 +288,7 @@ function Timeline({ entries }) {
     const Icon = check ? Activity : event ? CircleAlert : ShieldAlert
     const tone = check ? check.is_healthy ? 'green' : 'red' : event ? 'violet' : 'amber'
     const label = check ? 'Health check' : event ? 'Sentry error' : 'Security alert'
-    const detail = check ? resultLabel(check) : event ? event.title : `${alert.failure_count} failed logins from one source`
+    const detail = check ? resultLabel(check) : event ? event.title : securityAlertLabel(alert)
     const key = `${entry.source}-${check?.id ?? event?.event_id ?? alert.id}`
     return <li key={key}>
       <span className={`record-icon ${tone}`}><Icon size={17} /></span>
@@ -382,20 +398,20 @@ function SecurityLists({ api, revision, id }) {
       {alerts.loading && !alerts.data ? <Pending /> : alerts.data?.length ? <ul className="record-list">
         {alerts.data.map((alert) => <li key={alert.id}>
           <span className="record-icon amber"><ShieldAlert size={17} /></span>
-          <div className="record-main"><strong>{alert.failure_count} failed logins from one source</strong><span>{formatDate(alert.triggered_at)}</span></div>
+          <div className="record-main"><strong>{securityAlertLabel(alert)}</strong><span>{formatDate(alert.triggered_at)}</span></div>
         </li>)}
       </ul> : <Empty icon={ShieldAlert} title="No security alerts on this page" />}
       {alerts.data && <Pager offset={alertOffset} limit={PAGE_SIZE} count={alerts.data.length} setOffset={setAlertOffset} />}
     </section>
     <section className="card">
-      <CardHeading title="Failed-login events" /><Notice error>{events.error}</Notice>
+      <CardHeading title="Security events" /><Notice error>{events.error}</Notice>
       {events.loading && !events.data ? <Pending /> : events.data?.length ? <ul className="record-list">
         {events.data.map((event) => <li key={event.event_id}>
           <span className="record-icon amber"><ShieldAlert size={17} /></span>
-          <div className="record-main"><strong>Failed login</strong><span>{formatDate(event.received_at)}</span></div>
+          <div className="record-main"><strong>{event.event_type === 'suspicious_request' ? requestAlertLabel(event) : 'Failed login'}</strong><span>{formatDate(event.received_at)}</span></div>
           <code className="record-aside" title="Source fingerprint">{event.source_fingerprint.slice(0, 8)}…</code>
         </li>)}
-      </ul> : <Empty icon={ShieldAlert} title="No failed-login events on this page" />}
+      </ul> : <Empty icon={ShieldAlert} title="No security events on this page" />}
       {events.data && <Pager offset={eventOffset} limit={PAGE_SIZE} count={events.data.length} setOffset={setEventOffset} />}
     </section>
   </div>

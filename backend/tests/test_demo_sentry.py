@@ -125,6 +125,55 @@ class DemoSentryTest(IsolatedAsyncioTestCase):
 
 
 class DemoSecurityTest(IsolatedAsyncioTestCase):
+    async def test_lookup_flags_real_requests_and_sends_only_safe_metadata(self):
+        key = "test-ingest-key-" + "x" * 32
+        forwarded = []
+        client_class = httpx.AsyncClient
+
+        def collector(request):
+            self.assertEqual(request.headers["X-PulseGuard-Ingest-Key"], key)
+            forwarded.append(json.loads(request.content))
+            return httpx.Response(200, json={"recorded": True, "alert_id": 1})
+
+        with patch.dict("os.environ", {
+            "PULSEGUARD_SENTRY_DSN": "", "PULSEGUARD_DEMO_CONTROL_KEY": DEMO_CONTROL_KEY,
+            "PULSEGUARD_SECURITY_MONITOR_ID": "8", "PULSEGUARD_SECURITY_INGEST_KEY": key,
+        }):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=load_demo_app()), base_url="http://demo.local",
+            ) as client:
+                with patch("httpx.AsyncClient", side_effect=lambda **_: client_class(transport=httpx.MockTransport(collector))):
+                    path = "/demo/lookup"
+                    self.assertEqual((await client.get(path, params={"item": "private item"})).status_code, 401)
+                    for method, payload in (("GET", {"params": {"item": "valid-item"}}), ("POST", {"json": {"item": "valid-item"}})):
+                        allowed = await client.request(method, path, headers=DEMO_CONTROL_HEADERS, **payload)
+                        self.assertEqual(allowed.json(), {"accepted": True})
+                    self.assertEqual(forwarded, [])
+
+                    cases = (
+                        ("GET", {"params": {"item": "private item"}}, "invalid_identifier"),
+                        ("POST", {"json": {"item": "private item"}}, "invalid_identifier"),
+                        ("GET", {"params": [("item", "demo"), ("item", "other")]}, "invalid_shape"),
+                        ("POST", {"json": {"item": "x" * 1024}}, "input_too_long"),
+                    )
+                    for method, payload, rule in cases:
+                        blocked = await client.request(method, path, headers=DEMO_CONTROL_HEADERS, **payload)
+                        self.assertEqual(blocked.status_code, 400)
+                        self.assertEqual(blocked.json(), {"accepted": False, "rule": rule, "recorded": True})
+                        self.assertEqual(forwarded[-1]["request_method"], method)
+                        self.assertEqual(forwarded[-1]["request_rule"], rule)
+
+                    for event in forwarded:
+                        self.assertEqual(set(event), {"event_id", "event_type", "source_fingerprint", "request_method", "request_rule"})
+                        self.assertEqual(event["event_type"], "suspicious_request")
+                        self.assertEqual(event["source_fingerprint"], digest(key.encode(), b"lookup:127.0.0.1", "sha256").hex())
+                    self.assertEqual(len({event["event_id"] for event in forwarded}), len(cases))
+
+                with patch.dict("os.environ", {"PULSEGUARD_SECURITY_INGEST_KEY": ""}):
+                    blocked = await client.get(path, params={"item": "private item"}, headers=DEMO_CONTROL_HEADERS)
+                    self.assertEqual(blocked.status_code, 400)
+                    self.assertFalse(blocked.json()["recorded"])
+
     async def test_demo_sends_only_a_fingerprinted_security_event_to_pulseguard(self):
         key = "test-ingest-key-" + "x" * 32
 

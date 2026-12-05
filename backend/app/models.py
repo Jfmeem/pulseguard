@@ -89,6 +89,8 @@ class SecurityEvent(Base):
     monitor_id: Mapped[int] = mapped_column(ForeignKey("monitors.id"))
     event_id: Mapped[str] = mapped_column(String(36))
     event_type: Mapped[str] = mapped_column(String(32))
+    request_method: Mapped[str | None] = mapped_column(String(4))
+    request_rule: Mapped[str | None] = mapped_column(String(32))
     source_fingerprint: Mapped[str] = mapped_column(String(64))
     received_at: Mapped[float]
 
@@ -104,6 +106,8 @@ class SecurityAlert(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     monitor_id: Mapped[int] = mapped_column(ForeignKey("monitors.id"))
     alert_type: Mapped[str] = mapped_column(String(40))
+    request_method: Mapped[str | None] = mapped_column(String(4))
+    request_rule: Mapped[str | None] = mapped_column(String(32))
     source_fingerprint: Mapped[str] = mapped_column(String(64))
     triggered_at: Mapped[float]
     failure_count: Mapped[int]

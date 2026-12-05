@@ -1,3 +1,5 @@
+import json
+import re
 from hmac import compare_digest, digest
 from os import getenv
 from typing import Annotated
@@ -5,7 +7,8 @@ from uuid import uuid4
 
 import httpx
 import sentry_sdk
-from fastapi import Depends, FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 from sentry_sdk.integrations.fastapi import FastApiIntegration
@@ -39,6 +42,9 @@ if sentry_dsn:
 
 app = FastAPI(title="PulseGuard Demo API")
 app.state.healthy = True
+
+ITEM_ID = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+LOOKUP_INPUT_LIMIT = 1024
 
 demo_control_header = APIKeyHeader(
     name="X-PulseGuard-Demo-Key", scheme_name="DemoControlKey", auto_error=False,
@@ -106,6 +112,10 @@ async def trigger_sentry_error() -> None:
     dependencies=[Depends(require_demo_control)],
 )
 async def send_demo_login_failure(failure: DemoLoginFailure) -> DemoIngestResult:
+    return await send_security_event("login_failed", failure.source)
+
+
+async def send_security_event(event_type: str, source: str, **request_metadata: str) -> DemoIngestResult:
     key = getenv("PULSEGUARD_SECURITY_INGEST_KEY", "").strip()
     monitor_id = getenv("PULSEGUARD_SECURITY_MONITOR_ID", "").strip()
     if len(key.encode()) < 32 or not monitor_id.isascii() or not monitor_id.isdecimal():
@@ -115,8 +125,9 @@ async def send_demo_login_failure(failure: DemoLoginFailure) -> DemoIngestResult
     url = f"{api_origin}/monitors/{monitor_id}/security/events"
     event = {
         "event_id": str(uuid4()),
-        "event_type": "login_failed",
-        "source_fingerprint": digest(key.encode(), failure.source.encode(), "sha256").hex(),
+        "event_type": event_type,
+        "source_fingerprint": digest(key.encode(), source.encode(), "sha256").hex(),
+        **request_metadata,
     }
     try:
         async with httpx.AsyncClient(timeout=3, trust_env=False, follow_redirects=False) as client:
@@ -127,3 +138,62 @@ async def send_demo_login_failure(failure: DemoLoginFailure) -> DemoIngestResult
     if response.status_code != 200:
         raise HTTPException(status_code=502, detail="PulseGuard rejected the event. Check the monitor ID and ingest key")
     return DemoIngestResult.model_validate(response.json())
+
+
+async def lookup_input(request: Request) -> tuple[object, str | None]:
+    if request.method == "GET":
+        if len(request.scope["query_string"]) > LOOKUP_INPUT_LIMIT:
+            return None, "input_too_long"
+        fields = request.query_params.multi_items()
+        if len(fields) != 1 or fields[0][0] != "item":
+            return None, "invalid_shape"
+        return fields[0][1], None
+
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+        return None, "invalid_shape"
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > LOOKUP_INPUT_LIMIT:
+            return None, "input_too_long"
+        body.extend(chunk)
+    try:
+        # Pairs preserve duplicate fields so a repeated item is rejected like a repeated query parameter.
+        pairs = json.loads(body, object_pairs_hook=tuple)
+    except (ValueError, RecursionError):
+        return None, "invalid_shape"
+    if not isinstance(pairs, tuple) or len(pairs) != 1 or pairs[0][0] != "item":
+        return None, "invalid_shape"
+    return pairs[0][1], None
+
+
+@app.get(
+    "/demo/lookup", dependencies=[Depends(require_demo_control)], summary="Check an item ID from a query",
+    openapi_extra={"parameters": [{"name": "item", "in": "query", "required": True, "schema": {"type": "string"}}]},
+)
+@app.post(
+    "/demo/lookup", dependencies=[Depends(require_demo_control)], summary="Check an item ID from JSON",
+    openapi_extra={"requestBody": {"required": True, "content": {"application/json": {
+        "schema": {"type": "object", "properties": {"item": {"type": "string"}}, "required": ["item"]},
+        "example": {"item": "demo-item"},
+    }}}},
+)
+async def check_lookup(request: Request):
+    item, rule = await lookup_input(request)
+    if rule is None:
+        if not isinstance(item, str) or not item:
+            rule = "invalid_shape"
+        elif len(item) > 64:
+            rule = "input_too_long"
+        elif not ITEM_ID.fullmatch(item):
+            rule = "invalid_identifier"
+    if rule is None:
+        return {"accepted": True}
+
+    source = request.client.host if request.client else "unknown"
+    try:
+        result = await send_security_event(
+            "suspicious_request", f"lookup:{source}", request_method=request.method, request_rule=rule,
+        )
+    except (HTTPException, ValueError):
+        return JSONResponse(status_code=400, content={"accepted": False, "rule": rule, "recorded": False})
+    return JSONResponse(status_code=400, content={"accepted": False, "rule": rule, "recorded": result.recorded})

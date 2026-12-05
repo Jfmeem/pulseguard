@@ -37,7 +37,7 @@ from .schemas import (
     SentrySyncRead,
     UptimeRead,
 )
-from .security_events import SecurityIngest, authorize_monitor, record_failed_login
+from .security_events import SecurityIngest, authorize_monitor, record_security_event
 from .sentry_events import SentryRequestError, SentrySettings, fetch_project_events, save_project_events
 from .timeline import incident_evidence
 
@@ -255,7 +255,7 @@ def create_app(url: str | None = None) -> FastAPI:
     ) -> SecurityIngestRead:
         async with monitoring.write_lock, monitoring.sessions.begin() as session:
             await authorize_monitor(session, binding, monitor_id)
-            return await record_failed_login(session, monitor_id, body)
+            return await record_security_event(session, monitor_id, body)
 
     @app.get("/monitors/{monitor_id}/security/events", response_model=list[SecurityEventRead], tags=["Security"])
     async def list_security_events(

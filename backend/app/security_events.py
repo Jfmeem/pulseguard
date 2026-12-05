@@ -61,7 +61,7 @@ async def authorize_monitor(session: AsyncSession, binding: IngestBinding, monit
         raise HTTPException(status_code=409, detail="This monitor is archived and its history is read-only")
 
 
-async def record_failed_login(
+async def record_security_event(
     session: AsyncSession, monitor_id: int, body: SecurityEventCreate
 ) -> SecurityIngestRead:
     event_id = str(body.event_id)
@@ -77,24 +77,32 @@ async def record_failed_login(
         monitor_id=monitor_id,
         event_id=event_id,
         event_type=body.event_type,
+        request_method=body.request_method,
+        request_rule=body.request_rule,
         source_fingerprint=body.source_fingerprint,
         received_at=now,
     ))
-    failures = await session.scalar(
-        select(func.count()).where(
-            SecurityEvent.monitor_id == monitor_id,
-            SecurityEvent.event_type == body.event_type,
-            SecurityEvent.source_fingerprint == body.source_fingerprint,
-            SecurityEvent.received_at.between(window_start, now),
+    alert_type = "suspicious_request"
+    failures = 0
+    if body.event_type == "login_failed":
+        alert_type = ALERT_TYPE
+        failures = await session.scalar(
+            select(func.count()).where(
+                SecurityEvent.monitor_id == monitor_id,
+                SecurityEvent.event_type == body.event_type,
+                SecurityEvent.source_fingerprint == body.source_fingerprint,
+                SecurityEvent.received_at.between(window_start, now),
+            )
         )
-    )
-    if failures < FAILURE_THRESHOLD:
-        return SecurityIngestRead(recorded=True)
+        if failures < FAILURE_THRESHOLD:
+            return SecurityIngestRead(recorded=True)
 
     recent_alert = await session.scalar(
         select(SecurityAlert.id).where(
             SecurityAlert.monitor_id == monitor_id,
-            SecurityAlert.alert_type == ALERT_TYPE,
+            SecurityAlert.alert_type == alert_type,
+            SecurityAlert.request_method == body.request_method,
+            SecurityAlert.request_rule == body.request_rule,
             SecurityAlert.source_fingerprint == body.source_fingerprint,
             SecurityAlert.triggered_at.between(window_start, now),
         ).limit(1)
@@ -104,7 +112,9 @@ async def record_failed_login(
 
     alert = SecurityAlert(
         monitor_id=monitor_id,
-        alert_type=ALERT_TYPE,
+        alert_type=alert_type,
+        request_method=body.request_method,
+        request_rule=body.request_rule,
         source_fingerprint=body.source_fingerprint,
         triggered_at=now,
         failure_count=failures,
