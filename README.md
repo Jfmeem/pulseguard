@@ -22,7 +22,15 @@ Run `docker compose down` to stop the services and keep their data. Optional int
 
 The demo health endpoint is available immediately. To change the demo's health status or send a test event, first [enable the demo controls](#enable-the-demo-controls).
 
-GitHub Actions runs backend tests and a separate Compose smoke test on pushes to `main` and pull requests. The smoke test checks sign-in through the dashboard proxy, a demo outage, a security alert, and recovery.
+GitHub Actions runs backend tests and a separate Compose smoke test on pushes to `main` and pull requests. The smoke test covers sign-in through the dashboard proxy, outage detection and recovery, incident briefings, GET and POST security alerts, and monitor management.
+
+## Demo walkthrough
+
+1. Start the Compose stack and sign in to the [dashboard](http://127.0.0.1:5173). Add a monitor for `http://demo:8001/health` with expected status `200` and a five-second interval. Open it and wait for a successful check.
+2. [Authorize the demo controls](#enable-the-demo-controls) in Swagger. Send `{"healthy":false}` to `PUT /health/status`. After two failed checks, open the incident from **Incidents** and show the `503` entries in its evidence timeline. [Demo Swagger](http://127.0.0.1:8001/docs)
+3. If the integrations are configured, [import a Sentry error](#import-sentry-errors-into-an-incident-timeline) or [trigger a GET or POST security alert](#test-request-alerts-in-the-demo-api) while the incident is open. Show the evidence in the timeline.
+4. Send `{"healthy":true}` to `PUT /health/status`. Wait for a successful check, then refresh the same incident and confirm it shows **Resolved** and a recovery check with status `200`.
+5. Click **Generate briefing** to show the incident status, evidence counts, and investigation steps. This briefing works without an OpenAI API key.
 
 ## Open the dashboard
 
