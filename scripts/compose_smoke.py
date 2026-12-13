@@ -2,7 +2,7 @@
 
 import json
 from os import getenv
-from time import sleep
+from time import monotonic, sleep
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -133,6 +133,36 @@ def main():
     assert api("GET", f"{prefix}/checks")[-len(before):] == before
     assert api("GET", f"/incidents/{incident_id}")["incident"]["status"] == "resolved"
     print("Compose passed GET and POST request detection, demo authorization, incident recovery, and monitor controls.")
+
+    adaptive = api("POST", "/monitors", payload={
+        "name": "Adaptive Compose demo", "url": "http://demo:8001/health", "interval_seconds": 6,
+        "monitoring_mode": "adaptive", "min_interval_seconds": 5, "max_interval_seconds": 9,
+    })
+    assert adaptive["effective_interval_seconds"] == 6
+    adaptive_path = f"/monitors/{adaptive['id']}"
+    deadline = monotonic() + 55
+    while monotonic() < deadline:
+        if api("GET", adaptive_path)["effective_interval_seconds"] == 9:
+            break
+        sleep(0.5)
+    else:
+        raise AssertionError("Adaptive cadence did not increase after scheduled successes")
+    history = api("GET", f"{adaptive_path}/checks")
+    assert any(
+        row["effective_interval_seconds"] == 6 and row["next_interval_seconds"] == 9
+        and row["interval_reason"] == "stable_history" for row in history
+    )
+    demo("PUT", "/health/status", payload={"healthy": False})
+    try:
+        failure = api("POST", f"{adaptive_path}/checks")
+        assert failure["status_code"] == 503 and failure["next_interval_seconds"] == 5
+    finally:
+        demo("PUT", "/health/status", payload={"healthy": True})
+    api("POST", f"{adaptive_path}/checks")
+    assert api("GET", adaptive_path)["effective_interval_seconds"] == 6
+    history = api("GET", f"{adaptive_path}/checks")
+    assert any(row["interval_reason"] == "recovery" for row in history)
+    print("Compose passed adaptive scheduling, interval history, failure acceleration, and baseline recovery.")
 
 
 if __name__ == "__main__":

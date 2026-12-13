@@ -6,6 +6,7 @@ from time import time
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Path, Query
+from pydantic import ValidationError
 from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -15,6 +16,7 @@ from .dependencies import Monitoring, Session
 from .incident_analysis import DEFAULT_MODEL, build_incident_analysis, request_ai_interpretation
 from .models import Incident, Monitor, MonitorCheck, MonitorOwnership, SecurityAlert, SecurityEvent, SentryEvent
 from .monitoring import MonitorInactive, MonitoringService, check_endpoint
+from .monitoring_policy import reset_interval
 from .schemas import (
     CheckRead,
     CheckRequest,
@@ -29,6 +31,7 @@ from .schemas import (
     MonitorCreate,
     MonitorRead,
     MonitorStateUpdate,
+    MonitorUpdate,
     SecurityAlertRead,
     SecurityEventCreate,
     SecurityEventRead,
@@ -66,6 +69,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 Limit = Annotated[int, Query(ge=1, le=200)]
 Offset = Annotated[int, Query(ge=0, le=2_147_483_647)]
 EntityID = Annotated[int, Path(ge=1, le=2_147_483_647)]
+INTERVAL_FIELDS = ("interval_seconds", "monitoring_mode", "min_interval_seconds", "max_interval_seconds")
 
 
 def create_app(url: str | None = None) -> FastAPI:
@@ -84,6 +88,7 @@ def create_app(url: str | None = None) -> FastAPI:
         monitor = Monitor(
             **settings.model_dump(), next_check_at=time() + settings.interval_seconds
         )
+        reset_interval(monitor)
         async with monitoring.write_lock:
             session.add(monitor)
             await session.flush()
@@ -110,13 +115,25 @@ def create_app(url: str | None = None) -> FastAPI:
 
     @app.put("/monitors/{monitor_id}", response_model=MonitorRead)
     async def update_monitor(
-        monitor_id: EntityID, settings: MonitorCreate, user: CurrentUser,
+        monitor_id: EntityID, settings: MonitorUpdate, user: CurrentUser,
         session: Session, monitoring: Monitoring,
     ):
         user_id = user.id
         await session.close()
         async with modify_owned_monitor(monitoring, monitor_id, user_id) as (monitor, write_session):
             require_unarchived(monitor)
+            values = settings.model_dump()
+            if "monitoring_mode" not in settings.model_fields_set:
+                values["monitoring_mode"] = monitor.monitoring_mode
+            if values["monitoring_mode"] == "adaptive":
+                for field in ("min_interval_seconds", "max_interval_seconds"):
+                    if field not in settings.model_fields_set:
+                        values[field] = getattr(monitor, field)
+            try:
+                values = MonitorCreate.model_validate(values).model_dump()
+            except ValidationError as error:
+                raise HTTPException(status_code=422, detail=error.errors()[0]["msg"]) from None
+            interval_changed = any(values[field] != getattr(monitor, field) for field in INTERVAL_FIELDS)
             target_changed = settings.url != monitor.url or settings.expected_status != monitor.expected_status
             if target_changed:
                 open_incident = await write_session.scalar(select(Incident.id).where(
@@ -128,12 +145,13 @@ def create_app(url: str | None = None) -> FastAPI:
                 monitor.last_is_healthy = None
                 monitor.failure_streak = 0
                 monitor.first_failed_at = None
-                monitor.next_check_at = time()
-            elif settings.interval_seconds != monitor.interval_seconds:
-                monitor.next_check_at = time() + settings.interval_seconds
-
-            for field, value in settings.model_dump().items():
+            for field, value in values.items():
                 setattr(monitor, field, value)
+            if target_changed or interval_changed:
+                reset_interval(monitor, "settings_changed")
+                if monitor.monitoring_mode == "adaptive" and monitor.last_is_healthy is False:
+                    monitor.effective_interval_seconds = monitor.min_interval_seconds
+                monitor.next_check_at = time() + (0 if target_changed else monitor.effective_interval_seconds)
         return monitor
 
     @app.patch("/monitors/{monitor_id}/state", response_model=MonitorRead)
@@ -148,6 +166,7 @@ def create_app(url: str | None = None) -> FastAPI:
                 require_unarchived(monitor)
                 monitor.state = change.state
                 if change.state == "active":
+                    reset_interval(monitor, "resumed")
                     monitor.next_check_at = time()
                 else:
                     monitor.failure_streak = 0

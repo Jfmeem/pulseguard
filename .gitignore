@@ -3,7 +3,9 @@ __pycache__/
 *.pyc
 .env
 .env.*
+!.env.example
 .envrc
+.pytest_cache/
 *.pem
 *.key
 pulseguard.db*

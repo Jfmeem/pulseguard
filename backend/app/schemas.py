@@ -5,7 +5,7 @@ from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
-from .models import MonitorState
+from .models import IntervalReason, MonitoringMode, MonitorState
 
 DEFAULT_TARGETS = "http://127.0.0.1:8001/health,http://127.0.0.1:8001/unavailable"
 ALLOWED_TARGETS = frozenset(
@@ -46,17 +46,35 @@ class CheckResult(BaseModel):
     error: CheckError | None = None
 
 
+MonitorInterval = Annotated[int, Field(ge=5, le=86400)]
+
+
 class MonitorSettings(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     url: str
     expected_status: int = Field(default=200, ge=200, le=599)
-    interval_seconds: int = Field(default=30, ge=5, le=86400)
+    interval_seconds: MonitorInterval = 30
+    monitoring_mode: MonitoringMode = "fixed"
+    min_interval_seconds: MonitorInterval | None = None
+    max_interval_seconds: MonitorInterval | None = None
 
 
-class MonitorCreate(MonitorSettings):
+class MonitorUpdate(MonitorSettings):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     url: AllowedURL
+
+
+class MonitorCreate(MonitorUpdate):
+    @model_validator(mode="after")
+    def validate_interval_bounds(self):
+        minimum, maximum = self.min_interval_seconds, self.max_interval_seconds
+        if self.monitoring_mode == "fixed":
+            if minimum is not None or maximum is not None:
+                raise ValueError("Interval bounds are only used in adaptive mode")
+        elif minimum is None or maximum is None or not minimum <= self.interval_seconds <= maximum:
+            raise ValueError("Adaptive mode requires minimum <= configured interval <= maximum")
+        return self
 
 
 class MonitorStateUpdate(BaseModel):
@@ -70,6 +88,8 @@ class MonitorRead(MonitorSettings):
 
     id: int
     state: MonitorState
+    effective_interval_seconds: int
+    interval_reason: IntervalReason
     next_check_at: datetime
     last_checked_at: datetime | None
     last_is_healthy: bool | None
@@ -85,6 +105,9 @@ class CheckRead(BaseModel):
     response_time_ms: float | None
     is_healthy: bool
     error: CheckError | None
+    effective_interval_seconds: int | None = None
+    next_interval_seconds: int | None = None
+    interval_reason: IntervalReason | None = None
 
 
 class IncidentRead(BaseModel):

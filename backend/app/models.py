@@ -5,6 +5,11 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 MonitorState = Literal["active", "paused", "archived"]
+MonitoringMode = Literal["fixed", "adaptive"]
+IntervalReason = Literal[
+    "fixed_interval", "baseline", "settings_changed", "resumed", "stable_history",
+    "failure", "recovery", "schedule_gap", "stable_sample", "at_maximum", "manual_success",
+]
 
 
 class Base(DeclarativeBase):
@@ -28,6 +33,12 @@ class Monitor(Base):
     url: Mapped[str] = mapped_column(String(2048))
     expected_status: Mapped[int]
     interval_seconds: Mapped[int]
+    monitoring_mode: Mapped[MonitoringMode] = mapped_column(String(8), default="fixed", server_default="fixed")
+    min_interval_seconds: Mapped[int | None]
+    max_interval_seconds: Mapped[int | None]
+    effective_interval_seconds: Mapped[int] = mapped_column(server_default="30")
+    adaptive_success_streak: Mapped[int] = mapped_column(default=0, server_default="0")
+    interval_reason: Mapped[IntervalReason] = mapped_column(String(24), default="fixed_interval", server_default="fixed_interval")
     state: Mapped[MonitorState] = mapped_column(String(8), default="active", server_default="active")
     next_check_at: Mapped[float] = mapped_column(index=True)
     last_checked_at: Mapped[float | None]
@@ -58,6 +69,9 @@ class MonitorCheck(Base):
     response_time_ms: Mapped[float | None]
     is_healthy: Mapped[bool]
     error: Mapped[str | None] = mapped_column(String(32))
+    effective_interval_seconds: Mapped[int | None]
+    next_interval_seconds: Mapped[int | None]
+    interval_reason: Mapped[IntervalReason | None] = mapped_column(String(24))
 
     __table_args__ = (Index("ix_monitor_checks_monitor_time", "monitor_id", "checked_at"),)
 

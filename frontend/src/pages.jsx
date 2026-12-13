@@ -17,6 +17,21 @@ const errorLabels = {
   request_failed: 'Connection failed',
   target_not_allowed: 'Endpoint outside allowlist',
 }
+const intervalReasons = {
+  fixed_interval: 'Fixed interval',
+  baseline: 'Started at the configured interval',
+  settings_changed: 'Monitoring settings changed',
+  resumed: 'Monitoring resumed',
+  stable_history: 'Five successful scheduled checks',
+  failure: 'Failure detected',
+  recovery: 'Recovered',
+  schedule_gap: 'Restarted at the configured interval after a scheduling gap',
+  stable_sample: 'Successful scheduled check',
+  at_maximum: 'Maximum interval reached',
+  manual_success: 'Successful manual check',
+}
+
+const modeLabel = (monitor) => monitor.monitoring_mode === 'adaptive' ? 'Adaptive' : 'Fixed'
 
 function MonitorSelect({ monitors, value, onChange }) {
   return <Select label="Monitor" value={value} onChange={(event) => onChange(event.target.value)}>
@@ -34,14 +49,14 @@ function Metric({ label, value, icon: Icon, tone }) {
 function MonitorTable({ monitors }) {
   return <div className="table-wrap" role="region" aria-label="Endpoint monitors" tabIndex={0}>
     <table>
-      <thead><tr><th scope="col">Monitor</th><th scope="col">Status</th><th scope="col">Interval</th><th scope="col">Last check</th></tr></thead>
+      <thead><tr><th scope="col">Monitor</th><th scope="col">Status</th><th scope="col">Effective interval</th><th scope="col">Last check</th></tr></thead>
       <tbody>{monitors.map((monitor) => <tr key={monitor.id}>
         <td><div className="table-identity"><span className="table-icon"><Server size={16} /></span><div>
           <a className="row-link" href={`#/monitors/${monitor.id}`}>{monitor.name}</a>
           <span className="endpoint-url" title={monitor.url}>{monitor.url}</span>
         </div></div></td>
         <td><Status value={monitorStatus(monitor)} /></td>
-        <td className="table-number">{monitor.interval_seconds}s</td>
+        <td className="table-number">{modeLabel(monitor)} · {monitor.effective_interval_seconds}s</td>
         <td className="table-date">{formatDate(monitor.last_checked_at)}</td>
       </tr>)}</tbody>
     </table>
@@ -154,7 +169,12 @@ function resultLabel(check) {
 function CheckRows({ records }) {
   return <ul className="record-list">{records.map((check) => <li key={check.id}>
     <span className={`record-icon ${check.is_healthy ? 'green' : 'red'}`}><Activity size={17} /></span>
-    <div className="record-main"><strong>{resultLabel(check)}</strong><span>{formatDate(check.checked_at)}</span></div>
+    <div className="record-main">
+      <strong>{resultLabel(check)}</strong><span>{formatDate(check.checked_at)}</span>
+      {check.interval_reason && <span>
+        {check.effective_interval_seconds}s → {check.next_interval_seconds}s · {intervalReasons[check.interval_reason]}
+      </span>}
+    </div>
     <span className="record-aside">{check.response_time_ms === null ? '—' : `${formatNumber(check.response_time_ms)} ms`}</span>
   </li>)}</ul>
 }
@@ -222,8 +242,11 @@ export function MonitorDetail({ id, api, revision, refresh }) {
         <Status value={monitorStatus(monitor.data)} />
         <span className="endpoint-url" title={monitor.data.url}>{monitor.data.url}</span>
         <dl><dt>Expected status</dt><dd>HTTP {monitor.data.expected_status}</dd></dl>
-        <dl><dt>Interval</dt><dd>{monitor.data.interval_seconds}s</dd></dl>
+        <dl><dt>Mode</dt><dd>{modeLabel(monitor.data)}</dd></dl>
+        <dl><dt>Configured interval</dt><dd>{monitor.data.interval_seconds}s</dd></dl>
+        <dl><dt>Effective interval</dt><dd>{monitor.data.effective_interval_seconds}s</dd></dl>
         <dl><dt>Next check</dt><dd>{checking ? formatTime(monitor.data.next_check_at) : 'Unscheduled'}</dd></dl>
+        <dl><dt>Schedule reason</dt><dd>{intervalReasons[monitor.data.interval_reason]}</dd></dl>
       </section>
       {archived && <Notice>This monitor is archived. Its history is read-only.</Notice>}
       {state === 'paused' && <Notice>Scheduled and manual checks resume when you reactivate this monitor.</Notice>}

@@ -25,6 +25,8 @@ function MonitorDialog({ title, busy, error, onClose, children }) {
 export function MonitorFormDialog({ api, monitor, onClose, onSaved }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
+  const [mode, setMode] = useState(monitor?.monitoring_mode ?? 'fixed')
+  const [interval, setInterval] = useState(monitor?.interval_seconds ?? 30)
   const title = monitor ? 'Edit monitor' : 'Add monitor'
 
   async function submit(event) {
@@ -40,6 +42,9 @@ export function MonitorFormDialog({ api, monitor, onClose, onSaved }) {
           url: fields.get('url').trim(),
           expected_status: Number(fields.get('status')),
           interval_seconds: Number(fields.get('interval')),
+          monitoring_mode: mode,
+          min_interval_seconds: mode === 'adaptive' ? Number(fields.get('minimum')) : null,
+          max_interval_seconds: mode === 'adaptive' ? Number(fields.get('maximum')) : null,
         },
       })
       onSaved(saved)
@@ -55,8 +60,16 @@ export function MonitorFormDialog({ api, monitor, onClose, onSaved }) {
       <label>Endpoint URL<input name="url" type="url" placeholder={DEMO_ENDPOINT} defaultValue={monitor?.url} required maxLength={2048} disabled={busy} /><small>Use an endpoint from your backend’s monitoring allowlist.</small></label>
       <div className="form-columns">
         <label>Expected HTTP status<input name="status" type="number" min="200" max="599" defaultValue={monitor?.expected_status ?? 200} required disabled={busy} /></label>
-        <label>Check interval (seconds)<input name="interval" type="number" min="5" max="86400" defaultValue={monitor?.interval_seconds ?? 30} required disabled={busy} /></label>
+        <label>Configured interval (seconds)<input name="interval" type="number" min="5" max="86400" value={interval} onChange={(event) => setInterval(event.target.value)} required disabled={busy} /></label>
       </div>
+      <label>Monitoring mode<select value={mode} onChange={(event) => setMode(event.target.value)} disabled={busy}>
+        <option value="fixed">Fixed</option>
+        <option value="adaptive">Adaptive</option>
+      </select></label>
+      {mode === 'adaptive' && <div className="form-columns">
+        <label>Minimum interval (seconds)<input name="minimum" type="number" min="5" max={interval || 86400} defaultValue={monitor?.min_interval_seconds ?? 5} required disabled={busy} /></label>
+        <label>Maximum interval (seconds)<input name="maximum" type="number" min={interval || 5} max="86400" defaultValue={monitor?.max_interval_seconds ?? Math.min(86400, 4 * (Number(interval) || 30))} required disabled={busy} /></label>
+      </div>}
       <div className="dialog-actions">
         <button type="button" className="button secondary" disabled={busy} onClick={onClose}>Cancel</button>
         <button className="button primary" disabled={busy}>{busy ? 'Saving…' : monitor ? 'Save changes' : 'Add monitor'}</button>

@@ -184,7 +184,7 @@ tr:hover td { background: #fbfdfd; }
 .login-card p { color: var(--muted); line-height: 1.55; }
 .form { display: grid; gap: 15px; }
 .form label { display: grid; align-content: start; gap: 6px; min-width: 0; font-size: .875rem; font-weight: 620; }
-.form input { min-width: 0; width: 100%; border: 1px solid #cfdbe4; border-radius: 8px; padding: 9px 10px; min-height: 42px; color: var(--ink); font-size: 1rem; font-weight: 450; }
+.form input, .form select { min-width: 0; width: 100%; border: 1px solid #cfdbe4; border-radius: 8px; padding: 9px 10px; min-height: 42px; background: #fff; color: var(--ink); font-size: 1rem; font-weight: 450; }
 .form input::placeholder { color: #6a7986; }
 .form label small { color: var(--muted); line-height: 1.4; font-size: .8125rem; font-weight: 440; }
 .login-card .form .button { margin-top: 4px; }

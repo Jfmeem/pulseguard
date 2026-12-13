@@ -231,6 +231,48 @@ class MonitoringTest(IsolatedAsyncioTestCase):
                 self.assertEqual((await client.post(prefix + "/checks")).status_code, 409)
                 probe.assert_awaited_once()
 
+    async def test_due_monitors_probe_concurrently_without_duplicate_checks(self):
+        directory = self.enterContext(TemporaryDirectory())
+        path = (Path(directory) / "concurrent.db").as_posix()
+        both_started, finish = asyncio.Event(), asyncio.Event()
+        probes = []
+
+        async def check(url, expected_status):
+            probes.append(expected_status)
+            if len(probes) == 2:
+                both_started.set()
+            await finish.wait()
+            return CheckResult(url=url, status_code=expected_status, is_healthy=True)
+
+        with (
+            patch.object(MonitoringService, "schedule", new_callable=AsyncMock),
+            patch("backend.app.monitoring.check_endpoint", side_effect=check),
+        ):
+            async with open_client(f"sqlite+aiosqlite:///{path}") as (client, app):
+                service = app.state.monitoring
+                async with service.sessions() as session:
+                    await create_account(session, "owner", TEST_PASSWORD)
+                client.headers.update(await login(client, "owner"))
+                for status in (200, 204):
+                    response = await client.post("/monitors", json={
+                        "name": f"Probe {status}", "url": TARGET, "expected_status": status,
+                    })
+                    self.assertEqual(response.status_code, 201)
+                async with service.sessions.begin() as session:
+                    await session.execute(text("UPDATE monitors SET next_check_at = 0"))
+
+                scheduled = [asyncio.create_task(service.check_due()) for _ in range(2)]
+                try:
+                    await asyncio.wait_for(both_started.wait(), timeout=5)
+                finally:
+                    finish.set()
+                    await asyncio.gather(*scheduled)
+                self.assertCountEqual(probes, [200, 204])
+                for monitor in (await client.get("/monitors")).json():
+                    checks = (await client.get(f"/monitors/{monitor['id']}/checks")).json()
+                    self.assertEqual(len(checks), 1)
+                    self.assertEqual(checks[0]["status_code"], monitor["expected_status"])
+
     async def test_login_rate_limit_is_scoped_to_client_and_expires(self):
         directory = self.enterContext(TemporaryDirectory())
         path = (Path(directory) / "login-limit.db").as_posix()
@@ -395,10 +437,17 @@ class MonitoringTest(IsolatedAsyncioTestCase):
                 async with app.state.monitoring.sessions() as session:
                     self.assertEqual(await claim_existing(session, "owner"), 1)
                     self.assertEqual(await claim_existing(session, "other"), 0)
-                self.assertEqual((await client.get("/monitors/1")).json()["name"], "Legacy API")
-                self.assertEqual((await client.get("/monitors/1")).json()["state"], "active")
+                migrated = (await client.get("/monitors/1")).json()
+                self.assertEqual(migrated["name"], "Legacy API")
+                self.assertEqual(migrated["state"], "active")
+                self.assertEqual(migrated["monitoring_mode"], "fixed")
+                self.assertEqual(migrated["effective_interval_seconds"], 3600)
+                self.assertAlmostEqual(datetime.fromisoformat(migrated["next_check_at"]).timestamp(), now + 3600, places=5)
                 timeline = (await client.get("/incidents/1")).json()
                 self.assertEqual(timeline["checks"][0]["status_code"], 503)
+                self.assertIsNone(timeline["checks"][0]["effective_interval_seconds"])
+                self.assertIsNone(timeline["checks"][0]["next_interval_seconds"])
+                self.assertIsNone(timeline["checks"][0]["interval_reason"])
 
     async def test_sentry_sync_verifies_identity_and_scopes_timeline_by_owner_and_time(self):
         directory = self.enterContext(TemporaryDirectory())

@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .models import Incident, Monitor, MonitorCheck
+from .monitoring_policy import schedule_after_check
 from .schemas import ALLOWED_TARGETS, CheckResult
 
 logger = logging.getLogger(__name__)
@@ -66,14 +67,15 @@ class MonitoringService:
                     if due_only:
                         return None
                     raise MonitorInactive(f"Cannot run a check while this monitor is {monitor.state}")
-                if due_only and monitor.next_check_at > time():
+                started_at = time()
+                if due_only and monitor.next_check_at > started_at:
                     return None
 
             result = await check_endpoint(monitor.url, monitor.expected_status)
-            return await self.record_check(monitor, result, time())
+            return await self.record_check(monitor, result, time(), scheduled=due_only, started_at=started_at)
 
     async def record_check(
-        self, monitor: Monitor, result: CheckResult, checked_at: float
+        self, monitor: Monitor, result: CheckResult, checked_at: float, *, scheduled: bool, started_at: float,
     ) -> MonitorCheck:
         check = MonitorCheck(
             monitor_id=monitor.id,
@@ -82,6 +84,7 @@ class MonitoringService:
             response_time_ms=result.response_time_ms,
             is_healthy=result.is_healthy,
             error=result.error,
+            effective_interval_seconds=monitor.effective_interval_seconds,
         )
         async with self.write_lock, self.sessions.begin() as session:
             session.add_all([monitor, check])
@@ -90,9 +93,12 @@ class MonitoringService:
                     Incident.monitor_id == monitor.id, Incident.resolved_at.is_(None)
                 )
             )
+            check.interval_reason = schedule_after_check(
+                monitor, healthy=result.is_healthy, scheduled=scheduled, started_at=started_at, checked_at=checked_at,
+            )
+            check.next_interval_seconds = monitor.effective_interval_seconds
             monitor.last_checked_at = checked_at
             monitor.last_is_healthy = result.is_healthy
-            monitor.next_check_at = checked_at + monitor.interval_seconds
 
             if result.is_healthy:
                 monitor.failure_streak = 0
